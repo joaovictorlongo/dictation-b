@@ -22,7 +22,26 @@ pub fn load_models(asr_path: str, vad_path: str) -> u64 needs { NativeSys } fail
             let n = std.num.min(err_len, ERR_BUF_CAP)
             bytes_to_str_lossy_slice(err_buf.items.slice(0, n))
         } else {
-            "falha ao carregar modelo"
+            "falha ao carregar modelo TinyASR"
+        }
+        fail .ModelLoad { msg }
+    }
+    handle
+}
+
+/// Loads whisper.cpp GGML model on Apple Metal GPU.
+pub fn load_whisper_model(whisper_path: str) -> u64 needs { NativeSys } fails { DictationError } {
+    let err_buf: Vec<u8> = Vec.zeroed_u8(ERR_BUF_CAP)
+    let err_slice = err_buf.items.slice_mut(0, ERR_BUF_CAP)
+    let err_len: u64 = 0
+    let path_bytes = std.bytes.of_str(whisper_path)
+    let handle = NativeSys.whisper_load(path_bytes.view_of(), mut err_slice, mut err_len)
+    if handle == 0 {
+        let msg = if err_len > 0 {
+            let n = std.num.min(err_len, ERR_BUF_CAP)
+            bytes_to_str_lossy_slice(err_buf.items.slice(0, n))
+        } else {
+            "falha ao carregar modelo Whisper"
         }
         fail .ModelLoad { msg }
     }
@@ -51,6 +70,7 @@ pub fn transcribe_pcm_file(
     models_h: u64,
     lang: str,
     beam: u32,
+    vocab: str,
     pcm: [f32],
 ) -> str needs { NativeSys } fails { DictationError } {
     let err_buf: Vec<u8> = Vec.zeroed_u8(ERR_BUF_CAP)
@@ -69,6 +89,11 @@ pub fn transcribe_pcm_file(
     }
     defer NativeSys.asr_file_free(fh)
 
+    if !vocab.is_empty() {
+        let vbytes = std.bytes.of_str(vocab)
+        NativeSys.asr_file_set_context(fh, vbytes.view_of())
+    }
+
     let all_words: Vec<Word> = []
     let json_buf: Vec<u8> = Vec.zeroed_u8(JSON_BUF_CAP)
 
@@ -84,6 +109,38 @@ pub fn transcribe_pcm_file(
     NativeSys.asr_file_finish(fh)
     drain_file_words(fh, mut json_buf, mut all_words)?
     format_words(all_words.view_of())
+}
+
+/// Transcribes a 16 kHz mono float32 buffer using whisper.cpp on Apple Metal GPU.
+pub fn transcribe_pcm_whisper(
+    ctx_h: u64,
+    lang: str,
+    prompt: str,
+    pcm: [f32],
+) -> str needs { NativeSys } fails { DictationError } {
+    let out_buf: Vec<u8> = Vec.zeroed_u8(JSON_BUF_CAP)
+    let out_slice = out_buf.items.slice_mut(0, JSON_BUF_CAP)
+    let out_len: u64 = 0
+    let lang_b = std.bytes.of_str(lang)
+    let prompt_b = std.bytes.of_str(prompt)
+    let rc = NativeSys.whisper_transcribe(
+        ctx_h,
+        pcm,
+        lang_b.view_of(),
+        prompt_b.view_of(),
+        mut out_slice,
+        mut out_len,
+    )
+    if rc == 1 {
+        fail .BufferTooSmall { needed: out_len }
+    }
+    if rc < 0 {
+        fail .TranscribeFailed
+    }
+    if out_len == 0 {
+        return ""
+    }
+    bytes_to_str_lossy_slice(out_buf.items.slice(0, out_len))
 }
 
 priv fn drain_file_words(
@@ -115,6 +172,60 @@ priv fn drain_file_words(
     }
 }
 
+/// Holds exactly one loaded engine model at a time to keep RAM footprint minimal.
+pub struct EngineHub {
+    pub active: Engine,
+    pub tinyasr_h: u64,
+    pub whisper_h: u64,
+    pub asr_path: str,
+    pub vad_path: str,
+    pub whisper_path: str,
+    pub vocab_tinyasr: str,
+    pub vocab_whisper: str,
+    pub whisper_pcm: Vec<f32>,
+    pub whisper_lang: str,
+}
+
+pub fn EngineHub.new(
+    cfg: Config,
+    vocab_tinyasr: str,
+    vocab_whisper: str,
+) -> EngineHub needs { NativeSys } fails { DictationError } {
+    let tinyasr_h: u64 = 0
+    let whisper_h: u64 = 0
+    match cfg.engine {
+        .TinyAsr => {
+            tinyasr_h = load_models(cfg.model_path, cfg.vad_path)?
+        },
+        .Whisper => {
+            whisper_h = load_whisper_model(cfg.whisper_model_path)?
+        },
+    }
+    EngineHub {
+        active: cfg.engine,
+        tinyasr_h,
+        whisper_h,
+        asr_path: cfg.model_path.clone(),
+        vad_path: cfg.vad_path.clone(),
+        whisper_path: cfg.whisper_model_path.clone(),
+        vocab_tinyasr: vocab_tinyasr.clone(),
+        vocab_whisper: vocab_whisper.clone(),
+        whisper_pcm: [],
+        whisper_lang: cfg.lang.clone(),
+    }
+}
+
+pub fn EngineHub.free_handles(mut h: EngineHub) needs { NativeSys } {
+    if h.tinyasr_h != 0 {
+        NativeSys.asr_free(h.tinyasr_h)
+        h.tinyasr_h = 0
+    }
+    if h.whisper_h != 0 {
+        NativeSys.whisper_free(h.whisper_h)
+        h.whisper_h = 0
+    }
+}
+
 pub layer AudioInput.Live: AudioInput needs { NativeSys } {
     fn start() fails { DictationError } {
         let rc = NativeSys.audio_start()
@@ -130,26 +241,84 @@ pub layer AudioInput.Live: AudioInput needs { NativeSys } {
     }
 }
 
-pub layer Recognizer.Live(models_h: u64): Recognizer needs { NativeSys } {
-    fn start_session(lang: str, beam: u32) -> u64 fails { DictationError } {
-        let err_buf: Vec<u8> = Vec.zeroed_u8(ERR_BUF_CAP)
-        let err_slice = err_buf.items.slice_mut(0, ERR_BUF_CAP)
-        let err_len: u64 = 0
-        let lang_bytes = std.bytes.of_str(lang)
-        let sess = NativeSys.asr_session_new(models_h, lang_bytes.view_of(), beam, 0, mut err_slice, mut err_len)
-        if sess == 0 {
-            let msg = if err_len > 0 {
-                let n = std.num.min(err_len, ERR_BUF_CAP)
-                bytes_to_str_lossy_slice(err_buf.items.slice(0, n))
-            } else {
-                "falha ao criar sessão"
+priv const WHISPER_SESSION_SENTINEL: u64 = 0xFFFF_FFFF_FFFF_FFFE
+
+pub layer Recognizer.Live(move hub: std.sync.Shared<std.sync.Mutex<EngineHub>>): Recognizer needs { NativeSys } {
+    fn switch_engine(engine: Engine) fails { DictationError } {
+        hub.with_mutex { mut h =>
+            if h.active == engine {
+                return
             }
-            fail .SessionStart { msg }
+            match engine {
+                .TinyAsr => {
+                    let loaded = load_models(h.asr_path, h.vad_path)?
+                    if h.whisper_h != 0 {
+                        NativeSys.whisper_free(h.whisper_h)
+                        h.whisper_h = 0
+                    }
+                    h.tinyasr_h = loaded
+                    h.active = Engine.TinyAsr
+                    h.whisper_pcm.clear()
+                },
+                .Whisper => {
+                    let loaded = load_whisper_model(h.whisper_path)?
+                    if h.tinyasr_h != 0 {
+                        NativeSys.asr_free(h.tinyasr_h)
+                        h.tinyasr_h = 0
+                    }
+                    h.whisper_h = loaded
+                    h.active = Engine.Whisper
+                    h.whisper_pcm.clear()
+                },
+            }
         }
-        sess
+    }
+
+    fn start_session(lang: str, beam: u32) -> u64 fails { DictationError } {
+        hub.with_mutex { mut h =>
+            match h.active {
+                .TinyAsr => {
+                    let err_buf: Vec<u8> = Vec.zeroed_u8(ERR_BUF_CAP)
+                    let err_slice = err_buf.items.slice_mut(0, ERR_BUF_CAP)
+                    let err_len: u64 = 0
+                    let lang_bytes = std.bytes.of_str(lang)
+                    let sess = NativeSys.asr_session_new(h.tinyasr_h, lang_bytes.view_of(), beam, 0, mut err_slice, mut err_len)
+                    if sess == 0 {
+                        let msg = if err_len > 0 {
+                            let n = std.num.min(err_len, ERR_BUF_CAP)
+                            bytes_to_str_lossy_slice(err_buf.items.slice(0, n))
+                        } else {
+                            "falha ao criar sessão TinyASR"
+                        }
+                        fail .SessionStart { msg }
+                    }
+                    if !h.vocab_tinyasr.is_empty() {
+                        let vb = std.bytes.of_str(h.vocab_tinyasr)
+                        NativeSys.asr_session_set_context(sess, vb.view_of())
+                    }
+                    sess
+                },
+                .Whisper => {
+                    if h.whisper_h == 0 {
+                        fail .ModelLoad { msg: "modelo Whisper não carregado" }
+                    }
+                    h.whisper_pcm.clear()
+                    h.whisper_lang = lang.clone()
+                    WHISPER_SESSION_SENTINEL
+                },
+            }
+        }
     }
 
     fn push(session: u64, pcm: [f32]) -> Vec<AsrEvent> fails { DictationError } {
+        if session == WHISPER_SESSION_SENTINEL {
+            hub.with_mutex { mut h =>
+                for s in pcm {
+                    h.whisper_pcm.push(s)
+                }
+            }
+            return []
+        }
         let json_buf: Vec<u8> = Vec.zeroed_u8(JSON_BUF_CAP)
         let slice = json_buf.items.slice_mut(0, JSON_BUF_CAP)
         let out_len: u64 = 0
@@ -168,6 +337,24 @@ pub layer Recognizer.Live(models_h: u64): Recognizer needs { NativeSys } {
     }
 
     fn finish(session: u64) -> Vec<AsrEvent> fails { DictationError } {
+        if session == WHISPER_SESSION_SENTINEL {
+            let text = hub.with_mutex { mut h =>
+                let res = transcribe_pcm_whisper(
+                    h.whisper_h,
+                    h.whisper_lang,
+                    h.vocab_whisper,
+                    h.whisper_pcm.view_of(),
+                )?
+                h.whisper_pcm.clear()
+                res
+            }
+            if text.is_empty() {
+                return []
+            }
+            return [AsrEvent.Commit {
+                words: [Word { text, start: 0.0, end: 0.0, join: false }],
+            }]
+        }
         let json_buf: Vec<u8> = Vec.zeroed_u8(JSON_BUF_CAP)
         let slice = json_buf.items.slice_mut(0, JSON_BUF_CAP)
         let out_len: u64 = 0
@@ -186,6 +373,12 @@ pub layer Recognizer.Live(models_h: u64): Recognizer needs { NativeSys } {
     }
 
     fn close_session(session: u64) {
+        if session == WHISPER_SESSION_SENTINEL {
+            hub.with_mutex { mut h =>
+                h.whisper_pcm.clear()
+            }
+            return
+        }
         NativeSys.asr_session_free(session)
     }
 }
@@ -210,6 +403,10 @@ pub layer StatusUi.Live: StatusUi needs { NativeSys } {
         let sub_b = std.bytes.of_str(subtitle)
         let last_b = std.bytes.of_str(last_text)
         NativeSys.ui_set_state(state.to_code(), sub_b.view_of(), last_b.view_of())
+    }
+    fn set_engine(engine: Engine) {
+        let eb = std.bytes.of_str(engine.as_str())
+        NativeSys.ui_set_engine(eb.view_of())
     }
     fn notify_result(kind: i32, label: str) {
         let label_b = std.bytes.of_str(label)

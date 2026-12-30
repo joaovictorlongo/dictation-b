@@ -1,10 +1,35 @@
 namespace dictation_b
 
+/// Recognition backend.
+@derive(Copy, Show, Eq)
+pub enum Engine {
+    TinyAsr,
+    Whisper,
+}
+
+pub fn Engine.as_str(e: Engine) -> str {
+    match e {
+        .TinyAsr => "tinyasr",
+        .Whisper => "whisper",
+    }
+}
+
+pub fn Engine.parse(s: str) -> Option<Engine> {
+    if s == "tinyasr" {
+        .Some(Engine.TinyAsr)
+    } else if s == "whisper" {
+        .Some(Engine.Whisper)
+    } else {
+        .None
+    }
+}
+
 /// Failure parsing CLI arguments.
 @derive(Show, Eq)
 pub enum ConfigError {
     MissingArg { flag: str },
     InvalidBeam,
+    InvalidEngine { value: str },
     UnknownCommand { arg: str },
     MissingWavPath,
 }
@@ -22,10 +47,15 @@ pub enum Mode {
 /// Runtime configuration derived from flags, defaults, and environment.
 pub struct Config {
     pub mode: Mode,
+    pub engine: Engine,
     pub lang: str,
     pub beam: u32,
     pub model_path: str,
     pub vad_path: str,
+    pub whisper_model_path: str,
+    pub vocab_path: str,
+    pub use_vocab: bool,
+    pub vocab_explicit: bool,
     pub paste: bool,
 }
 
@@ -41,21 +71,53 @@ pub fn default_models_dir(home: str, env_models_dir: Option<str>) -> str {
     std.path.join(home, "Library/Application Support/dictation-b/models")
 }
 
+pub fn default_vocab_path(home: str) -> str {
+    if home.is_empty() {
+        return ""
+    }
+    std.path.join(home, ".config/dictation-b/vocab.txt")
+}
+
 pub fn parse_args(args: [str], home: str, env_models_dir: Option<str>) -> Config fails { ConfigError } {
     let dir = default_models_dir(home, env_models_dir)
     let mode = Mode.Menubar
     let mode_set = false
+    let engine = Engine.TinyAsr
     let lang = "pt"
     let beam: u32 = 4
     let model_path = std.path.join(dir, "en-es-it-pt.tzf")
     let vad_path = std.path.join(dir, "silero_vad.onnx")
+    let whisper_model_path = std.path.join(dir, "ggml-large-v3-turbo-q5_0.bin")
+    let vocab_path = default_vocab_path(home)
+    let use_vocab = true
+    let vocab_explicit = false
     let paste = true
 
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
         if a == "--help" || a == "-h" || a == "help" {
-            return Config { mode: Mode.Help, lang: lang.clone(), beam, model_path, vad_path, paste }
+            return Config {
+                mode: Mode.Help,
+                engine,
+                lang: lang.clone(),
+                beam,
+                model_path,
+                vad_path,
+                whisper_model_path,
+                vocab_path,
+                use_vocab,
+                vocab_explicit,
+                paste,
+            }
+        } else if a == "--engine" {
+            if i + 1 >= args.len() { fail .MissingArg { flag: "--engine" } }
+            let val = args[i + 1]
+            let .Some(parsed_eng) = Engine.parse(val) else {
+                fail .InvalidEngine { value: val.clone() }
+            }
+            engine = parsed_eng
+            i += 2
         } else if a == "--lang" {
             if i + 1 >= args.len() { fail .MissingArg { flag: "--lang" } }
             lang = args[i + 1].clone()
@@ -73,6 +135,19 @@ pub fn parse_args(args: [str], home: str, env_models_dir: Option<str>) -> Config
             if i + 1 >= args.len() { fail .MissingArg { flag: "--vad" } }
             vad_path = args[i + 1].clone()
             i += 2
+        } else if a == "--whisper-model" {
+            if i + 1 >= args.len() { fail .MissingArg { flag: "--whisper-model" } }
+            whisper_model_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--vocab" {
+            if i + 1 >= args.len() { fail .MissingArg { flag: "--vocab" } }
+            vocab_path = args[i + 1].clone()
+            use_vocab = true
+            vocab_explicit = true
+            i += 2
+        } else if a == "--no-vocab" {
+            use_vocab = false
+            i += 1
         } else if a == "--no-paste" || a == "--clipboard-only" {
             paste = false
             i += 1
@@ -103,5 +178,17 @@ pub fn parse_args(args: [str], home: str, env_models_dir: Option<str>) -> Config
         }
     }
 
-    Config { mode, lang, beam, model_path, vad_path, paste }
+    Config {
+        mode,
+        engine,
+        lang,
+        beam,
+        model_path,
+        vad_path,
+        whisper_model_path,
+        vocab_path,
+        use_vocab,
+        vocab_explicit,
+        paste,
+    }
 }

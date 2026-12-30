@@ -1,11 +1,16 @@
 third_party/
 vendor/lib/
+vendor/include/whisper.h
+vendor/include/ggml*.h
 build/
 dist/
 *.tzf
 *.tzf.gz
 *.onnx
 *.onnx.gz
+*.bin
 *.wav
 *.aiff
+vocab.local.txt
+.vocab.txt
 .DS_Store

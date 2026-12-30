@@ -724,6 +724,7 @@ enum {
     DB_EV_LANG = 3,
     DB_EV_QUIT = 4,
     DB_EV_OPEN_AX = 5,
+    DB_EV_ENGINE = 6,
 };
 
 typedef struct {
@@ -857,8 +858,10 @@ static BOOL try_install_event_tap(void) {
 @interface DictationMenuTarget : NSObject
 @property (nonatomic, copy) NSString *lastTranscript;
 @property (nonatomic, strong) NSMutableArray<NSMenuItem *> *langItems;
+@property (nonatomic, strong) NSMutableArray<NSMenuItem *> *engineItems;
 - (void)toggleDictation:(id)sender;
 - (void)selectLang:(NSMenuItem *)sender;
+- (void)selectEngine:(NSMenuItem *)sender;
 - (void)copyLast:(id)sender;
 - (void)openAccessibility:(id)sender;
 - (void)quitApp:(id)sender;
@@ -870,6 +873,7 @@ static BOOL try_install_event_tap(void) {
     if (self) {
         _lastTranscript = @"";
         _langItems = [NSMutableArray array];
+        _engineItems = [NSMutableArray array];
     }
     return self;
 }
@@ -894,6 +898,19 @@ static BOOL try_install_event_tap(void) {
             : NSControlStateValueOff;
     }
     push_ui_event(DB_EV_LANG, code.UTF8String);
+}
+
+- (void)selectEngine:(NSMenuItem *)sender {
+    NSString *code = sender.representedObject;
+    if (code == nil || code.length == 0) {
+        return;
+    }
+    for (NSMenuItem *item in self.engineItems) {
+        item.state = [item.representedObject isEqualToString:code]
+            ? NSControlStateValueOn
+            : NSControlStateValueOff;
+    }
+    push_ui_event(DB_EV_ENGINE, code.UTF8String);
 }
 
 - (void)copyLast:(id)sender {
@@ -933,7 +950,8 @@ static NSString *truncate_preview(NSString *s) {
 }
 
 int32_t db_ui_init(const uint8_t *langs_nl, size_t langs_len,
-                   const uint8_t *active_lang, size_t active_len) {
+                   const uint8_t *active_lang, size_t active_len,
+                   const uint8_t *active_engine, size_t engine_len) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -1001,6 +1019,33 @@ int32_t db_ui_init(const uint8_t *langs_nl, size_t langs_len,
         }
         lang_root.submenu = lang_menu;
         [menu addItem:lang_root];
+
+        NSString *engine_code = (active_engine != NULL && engine_len > 0)
+            ? [[NSString alloc] initWithBytes:active_engine length:engine_len encoding:NSUTF8StringEncoding]
+            : @"tinyasr";
+        if (engine_code == nil || engine_code.length == 0) {
+            engine_code = @"tinyasr";
+        }
+        NSMenuItem *eng_root = [[NSMenuItem alloc] initWithTitle:@"Motor" action:nil keyEquivalent:@""];
+        NSMenu *eng_menu = [[NSMenu alloc] initWithTitle:@"Motor"];
+        struct { NSString *code; NSString *title; } eng_specs[] = {
+            { @"tinyasr", @"TinyASR (35 MB · ~60 ms · CPU)" },
+            { @"whisper", @"Whisper Turbo (547 MB · Metal · EN+PT)" },
+        };
+        for (size_t i = 0; i < sizeof(eng_specs) / sizeof(eng_specs[0]); i++) {
+            NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:eng_specs[i].title
+                                                          action:@selector(selectEngine:)
+                                                   keyEquivalent:@""];
+            item.target = g_target;
+            item.representedObject = eng_specs[i].code;
+            item.state = [eng_specs[i].code isEqualToString:engine_code]
+                ? NSControlStateValueOn
+                : NSControlStateValueOff;
+            [eng_menu addItem:item];
+            [g_target.engineItems addObject:item];
+        }
+        eng_root.submenu = eng_menu;
+        [menu addItem:eng_root];
 
         g_last_item = [[NSMenuItem alloc] initWithTitle:@"Último ditado: (nenhum)"
                                                  action:@selector(copyLast:)
@@ -1139,6 +1184,23 @@ void db_ui_set_state(int32_t state,
             }
         }
         update_permission_menu_items();
+    }
+}
+
+void db_ui_set_engine(const uint8_t *engine, size_t engine_len) {
+    @autoreleasepool {
+        if (g_target == nil || engine == NULL || engine_len == 0) {
+            return;
+        }
+        NSString *code = [[NSString alloc] initWithBytes:engine length:engine_len encoding:NSUTF8StringEncoding];
+        if (code == nil || code.length == 0) {
+            return;
+        }
+        for (NSMenuItem *item in g_target.engineItems) {
+            item.state = [item.representedObject isEqualToString:code]
+                ? NSControlStateValueOn
+                : NSControlStateValueOff;
+        }
     }
 }
 

@@ -1,0 +1,45 @@
+# Exemplo de vocabulário para dictation-b (copie para ~/.config/dictation-b/vocab.txt)
+# Um termo por linha ou separado por vírgula. Linhas começando com # são ignoradas.
+# Carregado automaticamente por ambos os motores:
+#   - TinyASR: context biasing (tinyasr_session_set_context / tinyasr_file_set_context)
+#   - Whisper large-v3-turbo: initial_prompt
+
+# Linguagens e frameworks
+TypeScript
+JavaScript
+Rust
+Python
+Go
+React
+Angular
+Node.js
+PostgreSQL
+Docker
+
+# Fluxo Git / engenharia
+GitHub
+pull request
+branch
+merge
+commit
+rebase
+worktree
+deploy
+build
+lint
+refactor
+benchmark
+endpoint
+middleware
+schema
+
+# Ferramentas de IA / sistemas
+Blood
+TinyASR
+Whisper
+Apple Metal
+Apple Silicon
+macOS
+CLI
+API
+SDK

@@ -6,26 +6,34 @@ priv const EV_PTT_UP: i32 = 2
 priv const EV_LANG: i32 = 3
 priv const EV_QUIT: i32 = 4
 priv const EV_OPEN_AX: i32 = 5
+priv const EV_ENGINE: i32 = 6
+
+priv const TINYASR_VOCAB_MAX_BYTES: u64 = 1200
+priv const WHISPER_VOCAB_MAX_BYTES: u64 = 700
 
 priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
         """
-        dictation-b — Ditado offline ultra-leve em pt-BR (Blood + TinyASR CPU/NEON)
+        dictation-b — Ditado offline ultra-leve em pt-BR (Blood + TinyASR / Whisper Metal)
 
         Uso:
           dictation-b [menubar] [opções]     Inicia o app na barra de menus (Segure ⌥ Direito)
-          dictation-b listen [opções]        Escuta o microfone e imprime transcrição ao vivo
+          dictation-b listen [opções]        Escuta o microfone e imprime transcrição ao vivo (TinyASR)
           dictation-b transcribe <wav>       Transcreve um arquivo WAV 16 kHz (PCM16/Float32)
           dictation-b bench <wav>            Faz warmup + 5 iterações cronometradas
-          dictation-b langs                  Lista os idiomas suportados pelo modelo .tzf
+          dictation-b langs                  Lista os idiomas suportados pelo modelo TinyASR
 
         Opções:
-          --lang <code>      Idioma do modelo (padrão: pt)
-          --beam <n>         Largura do beam no segundo passo (padrão: 4; 1 = mais rápido)
-          --model <path>     Caminho para o arquivo .tzf
-          --vad <path>       Caminho para o arquivo silero_vad.onnx
-          --clipboard-only   Apenas copia para o clipboard (alias: --no-paste)
-          --no-paste         Desativa inserção direta no cursor e usa apenas clipboard
+          --engine <name>        Motor: tinyasr (padrão) ou whisper (large-v3-turbo Metal)
+          --lang <code>          Idioma do modelo (padrão: pt)
+          --beam <n>             Largura do beam no TinyASR (padrão: 4; 1 = mais rápido)
+          --model <path>         Caminho para o arquivo .tzf (TinyASR)
+          --vad <path>           Caminho para o arquivo silero_vad.onnx
+          --whisper-model <path> Caminho para ggml-large-v3-turbo-q5_0.bin
+          --vocab <path>         Vocabulário customizado (padrão: ~/.config/dictation-b/vocab.txt)
+          --no-vocab             Desativa o carregamento do vocabulário
+          --clipboard-only       Apenas copia para o clipboard (alias: --no-paste)
+          --no-paste             Desativa inserção direta no cursor e usa apenas clipboard
         """
     )
 }
@@ -57,7 +65,57 @@ priv fn format_rss_mb() -> str {
     }
 }
 
-priv fn run_langs(models_h: u64) -> u8 needs { std.sys.Stdio, NativeSys } {
+priv struct LoadedVocab {
+    pub tinyasr: str,
+    pub whisper: str,
+}
+
+priv fn load_vocab(cfg: Config) -> LoadedVocab needs { std.sys.Fs, std.sys.Stdio } {
+    if !cfg.use_vocab || cfg.vocab_path.is_empty() {
+        return LoadedVocab { tinyasr: "", whisper: "" }
+    }
+    let exists = try {
+        std.sys.Fs.exists(cfg.vocab_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("aviso: erro ao checar vocabulário (${cfg.vocab_path}): $e")
+            false
+        },
+    }
+    if !exists {
+        if cfg.vocab_explicit {
+            std.sys.Stdio.eprintln("aviso: arquivo de vocabulário não encontrado: ${cfg.vocab_path}")
+        }
+        return LoadedVocab { tinyasr: "", whisper: "" }
+    }
+    let raw = try {
+        std.sys.Fs.read_text(cfg.vocab_path)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("aviso: erro ao ler vocabulário ($path): $kind")
+            return LoadedVocab { tinyasr: "", whisper: "" }
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("aviso: vocabulário (${cfg.vocab_path}) não está em UTF-8 válido")
+            return LoadedVocab { tinyasr: "", whisper: "" }
+        },
+    }
+    LoadedVocab {
+        tinyasr: parse_vocab(raw, TINYASR_VOCAB_MAX_BYTES),
+        whisper: parse_vocab(raw, WHISPER_VOCAB_MAX_BYTES),
+    }
+}
+
+priv fn run_langs(cfg: Config) -> u8 needs { std.sys.Stdio, NativeSys } {
+    let models_h = try {
+        load_models(cfg.model_path, cfg.vad_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("erro ao carregar modelo TinyASR: $e")
+            return 1
+        },
+    }
+    defer NativeSys.asr_free(models_h)
     let langs = list_langs(models_h)
     for l in langs {
         try {
@@ -72,7 +130,7 @@ priv fn run_langs(models_h: u64) -> u8 needs { std.sys.Stdio, NativeSys } {
     0
 }
 
-priv fn run_transcribe(models_h: u64, cfg: Config, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeSys } {
+priv fn run_transcribe_with_engine(cfg: Config, vocab: LoadedVocab, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeSys } {
     let raw = try {
         std.sys.Fs.read(path)?
     } catch {
@@ -90,9 +148,43 @@ priv fn run_transcribe(models_h: u64, cfg: Config, path: str) -> u8 needs { std.
         },
     }
 
+    let load_t0 = std.perf.now_ns()
+    let tinyasr_h: u64 = 0
+    let whisper_h: u64 = 0
+    match cfg.engine {
+        .TinyAsr => {
+            tinyasr_h = try {
+                load_models(cfg.model_path, cfg.vad_path)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("erro ao carregar TinyASR (${cfg.model_path}): $e")
+                    return 1
+                },
+            }
+        },
+        .Whisper => {
+            whisper_h = try {
+                load_whisper_model(cfg.whisper_model_path)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("erro ao carregar Whisper (${cfg.whisper_model_path}): $e")
+                    return 1
+                },
+            }
+        },
+    }
+    defer {
+        if tinyasr_h != 0 { NativeSys.asr_free(tinyasr_h) }
+        if whisper_h != 0 { NativeSys.whisper_free(whisper_h) }
+    }
+    let load_ms = (std.perf.now_ns() - load_t0) / 1_000_000
+
     let t0 = std.perf.now_ns()
     let text = try {
-        transcribe_pcm_file(models_h, cfg.lang, cfg.beam, wav.samples.view_of())?
+        match cfg.engine {
+            .TinyAsr => transcribe_pcm_file(tinyasr_h, cfg.lang, cfg.beam, vocab.tinyasr, wav.samples.view_of())?,
+            .Whisper => transcribe_pcm_whisper(whisper_h, cfg.lang, vocab.whisper, wav.samples.view_of())?,
+        }
     } catch {
         e => {
             std.sys.Stdio.eprintln("erro na transcrição: $e")
@@ -111,13 +203,14 @@ priv fn run_transcribe(models_h: u64, cfg: Config, path: str) -> u8 needs { std.
             return 1
         },
     }
+    let v_tag = if cfg.use_vocab && (!vocab.tinyasr.is_empty() || !vocab.whisper.is_empty()) { "on" } else { "off" }
     std.sys.Stdio.eprintln(
-        "áudio: ${audio_ms} ms | latência: ${format_ms_tenths(elapsed_ns)} ms | RTFx: ${format_rtfx(audio_s, elapsed_ns)}x | RSS: ${format_rss_mb()} MB"
+        "motor: ${cfg.engine.as_str()} (vocab=$v_tag, load=${load_ms} ms) | áudio: ${audio_ms} ms | latência: ${format_ms_tenths(elapsed_ns)} ms | RTFx: ${format_rtfx(audio_s, elapsed_ns)}x | RSS: ${format_rss_mb()} MB"
     )
     0
 }
 
-priv fn run_bench(models_h: u64, cfg: Config, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeSys } {
+priv fn run_bench_with_engine(cfg: Config, vocab: LoadedVocab, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeSys } {
     let raw = try {
         std.sys.Fs.read(path)?
     } catch {
@@ -135,9 +228,42 @@ priv fn run_bench(models_h: u64, cfg: Config, path: str) -> u8 needs { std.sys.F
         },
     }
 
-    // Warmup pass
+    let load_t0 = std.perf.now_ns()
+    let tinyasr_h: u64 = 0
+    let whisper_h: u64 = 0
+    match cfg.engine {
+        .TinyAsr => {
+            tinyasr_h = try {
+                load_models(cfg.model_path, cfg.vad_path)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("erro ao carregar TinyASR (${cfg.model_path}): $e")
+                    return 1
+                },
+            }
+        },
+        .Whisper => {
+            whisper_h = try {
+                load_whisper_model(cfg.whisper_model_path)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("erro ao carregar Whisper (${cfg.whisper_model_path}): $e")
+                    return 1
+                },
+            }
+        },
+    }
+    defer {
+        if tinyasr_h != 0 { NativeSys.asr_free(tinyasr_h) }
+        if whisper_h != 0 { NativeSys.whisper_free(whisper_h) }
+    }
+    let load_ms = (std.perf.now_ns() - load_t0) / 1_000_000
+
     let warm_text = try {
-        transcribe_pcm_file(models_h, cfg.lang, cfg.beam, wav.samples.view_of())?
+        match cfg.engine {
+            .TinyAsr => transcribe_pcm_file(tinyasr_h, cfg.lang, cfg.beam, vocab.tinyasr, wav.samples.view_of())?,
+            .Whisper => transcribe_pcm_whisper(whisper_h, cfg.lang, vocab.whisper, wav.samples.view_of())?,
+        }
     } catch {
         e => {
             std.sys.Stdio.eprintln("erro no warmup: $e")
@@ -149,7 +275,10 @@ priv fn run_bench(models_h: u64, cfg: Config, path: str) -> u8 needs { std.sys.F
     for _ in 0..5 {
         let t0 = std.perf.now_ns()
         let _ = try {
-            transcribe_pcm_file(models_h, cfg.lang, cfg.beam, wav.samples.view_of())?
+            match cfg.engine {
+                .TinyAsr => transcribe_pcm_file(tinyasr_h, cfg.lang, cfg.beam, vocab.tinyasr, wav.samples.view_of())?,
+                .Whisper => transcribe_pcm_whisper(whisper_h, cfg.lang, vocab.whisper, wav.samples.view_of())?,
+            }
         } catch {
             e => {
                 std.sys.Stdio.eprintln("erro na iteração: $e")
@@ -163,14 +292,28 @@ priv fn run_bench(models_h: u64, cfg: Config, path: str) -> u8 needs { std.sys.F
     let audio_s = wav.samples.len().to_f64() / 16000.0
     let audio_ms = (wav.samples.len() * 1000) / 16000
 
+    std.sys.Stdio.eprintln("modelo (${cfg.engine.as_str()}) carregado em ${load_ms} ms")
     std.sys.Stdio.eprintln("texto: $warm_text")
     std.sys.Stdio.eprintln(
-        "bench (5 runs, beam=${cfg.beam}, lang=${cfg.lang}): áudio ${audio_ms} ms | mediana ${format_ms_tenths(median_ns)} ms | RTFx ${format_rtfx(audio_s, median_ns)}x | RSS ${format_rss_mb()} MB"
+        "bench (5 runs, motor=${cfg.engine.as_str()}, beam=${cfg.beam}, lang=${cfg.lang}): áudio ${audio_ms} ms | mediana ${format_ms_tenths(median_ns)} ms | RTFx ${format_rtfx(audio_s, median_ns)}x | RSS ${format_rss_mb()} MB"
     )
     0
 }
 
-priv fn run_listen(models_h: u64, cfg: Config) -> u8 needs { std.sys.Stdio, NativeSys } {
+priv fn run_listen(cfg: Config, vocab: LoadedVocab) -> u8 needs { std.sys.Stdio, NativeSys } {
+    if cfg.engine is .Whisper {
+        std.sys.Stdio.eprintln("nota: modo 'listen' (streaming ao vivo) usa TinyASR; para Whisper use 'menubar' ou 'transcribe'.")
+    }
+    let models_h = try {
+        load_models(cfg.model_path, cfg.vad_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("erro ao carregar TinyASR: $e")
+            return 1
+        },
+    }
+    defer NativeSys.asr_free(models_h)
+
     let err_buf: Vec<u8> = Vec.zeroed_u8(512)
     let err_slice = err_buf.items.slice_mut(0, 512)
     let err_len: u64 = 0
@@ -181,6 +324,11 @@ priv fn run_listen(models_h: u64, cfg: Config) -> u8 needs { std.sys.Stdio, Nati
         return 1
     }
     defer NativeSys.asr_session_free(sess)
+
+    if !vocab.tinyasr.is_empty() {
+        let vb = std.bytes.of_str(vocab.tinyasr)
+        NativeSys.asr_session_set_context(sess, vb.view_of())
+    }
 
     let rc = NativeSys.audio_start()
     if rc < 0 {
@@ -234,12 +382,32 @@ priv fn run_listen(models_h: u64, cfg: Config) -> u8 needs { std.sys.Stdio, Nati
     0
 }
 
-priv fn run_menubar(models_h: u64, cfg: Config) -> u8 needs { std.sys.Stdio, NativeSys } {
-    let langs = list_langs(models_h)
+priv fn run_menubar(cfg: Config, vocab: LoadedVocab) -> u8 needs { std.sys.Stdio, NativeSys } {
+    let load_t0 = std.perf.now_ns()
+    let hub_val = try {
+        EngineHub.new(cfg, vocab.tinyasr, vocab.whisper)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("erro ao carregar motor '${cfg.engine.as_str()}': $e")
+            std.sys.Stdio.eprintln("execute ./scripts/setup.sh para compilar TinyASR/Whisper e baixar os modelos.")
+            return 1
+        },
+    }
+    let load_ms = (std.perf.now_ns() - load_t0) / 1_000_000
+    std.sys.Stdio.eprintln(
+        "dictation-b pronto (motor=${cfg.engine.as_str()}, carregado em ${load_ms} ms, RSS ${format_rss_mb()} MB)"
+    )
+
+    let langs: Vec<str> = if hub_val.tinyasr_h != 0 {
+        list_langs(hub_val.tinyasr_h)
+    } else {
+        ["pt", "en", "es", "it"]
+    }
     let langs_nl = std.text.join(langs, "\n")
     let langs_bytes = std.bytes.of_str(langs_nl)
     let active_bytes = std.bytes.of_str(cfg.lang)
-    let ui_rc = NativeSys.ui_init(langs_bytes.view_of(), active_bytes.view_of())
+    let engine_bytes = std.bytes.of_str(cfg.engine.as_str())
+    let ui_rc = NativeSys.ui_init(langs_bytes.view_of(), active_bytes.view_of(), engine_bytes.view_of())
     defer NativeSys.ui_shutdown()
 
     if NativeSys.check_accessibility(0) == 0 {
@@ -250,14 +418,27 @@ priv fn run_menubar(models_h: u64, cfg: Config) -> u8 needs { std.sys.Stdio, Nat
         std.sys.Stdio.eprintln("aviso: CGEventTap inativo; usando monitor global como fallback.")
     }
 
+    let hub = std.sync.Shared.new_mutex(move hub_val)
+    let hub_rec = hub.share()
+    defer {
+        hub.with_mutex { mut h =>
+            h.free_handles()
+        }
+        std.sync.Shared.release_mutex(move hub)
+    }
+
     provide {
         AudioInput.Live,
-        Recognizer.Live(models_h),
+        Recognizer.Live(move hub_rec),
         TextInjector.Live,
         StatusUi.Live,
     } {
-        let ctrl = DictationController.new(cfg.lang, cfg.beam, cfg.paste)
-        StatusUi.set_state(UiState.Idle, "Pronto (${ctrl.lang}) · RSS ${format_rss_mb()} MB", "")
+        let ctrl = DictationController.new(cfg.lang, cfg.beam, cfg.paste, cfg.engine)
+        StatusUi.set_state(
+            UiState.Idle,
+            "Pronto (${ctrl.lang} · ${ctrl.engine.as_str()}) · RSS ${format_rss_mb()} MB",
+            "",
+        )
 
         let arg_buf: Vec<u8> = Vec.zeroed_u8(64)
         loop {
@@ -281,6 +462,21 @@ priv fn run_menubar(models_h: u64, cfg: Config) -> u8 needs { std.sys.Stdio, Nat
                         },
                     }
                     ctrl.on_lang_change(code)
+                }
+            } else if ev == EV_ENGINE {
+                if arg_len > 0 {
+                    let n = std.num.min(arg_len, 64)
+                    let name = try {
+                        std.bytes.to_str(arg_buf.items.slice(0, n))?
+                    } catch {
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("aviso: nome de motor inválido")
+                            ""
+                        },
+                    }
+                    if Engine.parse(name) is .Some(eng) {
+                        ctrl.on_engine_change(eng)
+                    }
                 }
             } else if ev == EV_OPEN_AX {
                 let _ = NativeSys.check_accessibility(1)
@@ -314,32 +510,15 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return 0
         }
 
-        let load_t0 = std.perf.now_ns()
-        let models_h = try {
-            load_models(cfg.model_path, cfg.vad_path)?
-        } catch {
-            e => {
-                std.sys.Stdio.eprintln("erro ao carregar modelos (${cfg.model_path}): $e")
-                std.sys.Stdio.eprintln("execute ./scripts/setup.sh para compilar TinyASR e baixar os modelos.")
-                return 1
-            },
-        }
-        defer NativeSys.asr_free(models_h)
-        let load_ms = (std.perf.now_ns() - load_t0) / 1_000_000
+        let vocab = load_vocab(cfg)
 
         match cfg.mode {
             .Help => 0,
-            .Langs => run_langs(models_h),
-            .Transcribe { path } => run_transcribe(models_h, cfg, path),
-            .Bench { path } => {
-                std.sys.Stdio.eprintln("modelo carregado em ${load_ms} ms")
-                run_bench(models_h, cfg, path)
-            },
-            .Listen => run_listen(models_h, cfg),
-            .Menubar => {
-                std.sys.Stdio.eprintln("dictation-b pronto (modelo carregado em ${load_ms} ms, RSS ${format_rss_mb()} MB)")
-                run_menubar(models_h, cfg)
-            },
+            .Langs => run_langs(cfg),
+            .Transcribe { path } => run_transcribe_with_engine(cfg, vocab, path),
+            .Bench { path } => run_bench_with_engine(cfg, vocab, path),
+            .Listen => run_listen(cfg, vocab),
+            .Menubar => run_menubar(cfg, vocab),
         }
     }
 }

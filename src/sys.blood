@@ -1,8 +1,9 @@
 namespace dictation_b
 
-/// Native C/Objective-C bridge wrapping TinyASR (CPU/NEON + GCD) and macOS
-/// AudioToolbox, Accessibility paste, and NSStatusItem + CGEventTap menu bar UI.
+/// Native C/Objective-C bridge wrapping TinyASR (CPU/NEON + GCD),
+/// whisper.cpp (Apple Metal GPU), and macOS AudioToolbox / direct insert / menu bar UI.
 pub extern service NativeSys {
+    // ---- TinyASR ----
     fn asr_load(
         asr_path: [u8],
         vad_path: [u8],
@@ -30,6 +31,8 @@ pub extern service NativeSys {
         mut out_err_len: u64,
     ) -> u64 = "db_asr_session_new";
 
+    fn asr_session_set_context(sess_h: u64, vocab: [u8]) = "db_asr_session_set_context";
+
     fn asr_session_push(
         sess_h: u64,
         pcm: [f32],
@@ -53,6 +56,7 @@ pub extern service NativeSys {
         mut out_err_len: u64,
     ) -> u64 = "db_asr_file_new";
 
+    fn asr_file_set_context(file_h: u64, vocab: [u8]) = "db_asr_file_set_context";
     fn asr_file_push(file_h: u64, pcm: [f32]) = "db_asr_file_push";
     fn asr_file_finish(file_h: u64) = "db_asr_file_finish";
 
@@ -64,17 +68,37 @@ pub extern service NativeSys {
 
     fn asr_file_free(file_h: u64) = "db_asr_file_free";
 
+    // ---- whisper.cpp (Apple Metal) ----
+    fn whisper_load(
+        model_path: [u8],
+        mut err_buf: [u8],
+        mut out_err_len: u64,
+    ) -> u64 = "db_whisper_load";
+
+    fn whisper_free(ctx_h: u64) = "db_whisper_free";
+
+    fn whisper_transcribe(
+        ctx_h: u64,
+        pcm: [f32],
+        lang: [u8],
+        prompt: [u8],
+        mut out_text: [u8],
+        mut out_len: u64,
+    ) -> i32 = "db_whisper_transcribe";
+
+    // ---- macOS audio, accessibility, direct insert, menu bar UI ----
     fn audio_start() -> i32 = "db_audio_start";
     fn audio_read(mut out_pcm: [f32]) -> u64 = "db_audio_read";
     fn audio_stop() = "db_audio_stop";
     fn sleep_ms(ms: u32) = "db_sleep_ms";
 
     fn check_accessibility(prompt: i32) -> i32 = "db_check_accessibility";
-    fn inject_text(text: [u8], do_paste: i32) -> i32 = "db_inject_text";
+    fn inject_text(text: [u8], allow_direct: i32) -> i32 = "db_inject_text";
 
-    fn ui_init(langs_nl: [u8], active_lang: [u8]) -> i32 = "db_ui_init";
+    fn ui_init(langs_nl: [u8], active_lang: [u8], active_engine: [u8]) -> i32 = "db_ui_init";
     fn ui_poll_event(timeout_ms: u32, mut out_arg: [u8], mut out_arg_len: u64) -> i32 = "db_ui_poll_event";
     fn ui_set_state(state: i32, subtitle: [u8], last_text: [u8]) = "db_ui_set_state";
+    fn ui_set_engine(engine: [u8]) = "db_ui_set_engine";
     fn ui_notify_result(kind: i32, label: [u8]) = "db_ui_notify_result";
     fn ui_shutdown() = "db_ui_shutdown";
 }

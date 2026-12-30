@@ -9,9 +9,10 @@ pub enum DictationError {
     BufferTooSmall { needed: u64 },
     InvalidHandle,
     JsonError { msg: str },
+    TranscribeFailed,
 }
 
-/// Result of attempting to inject text at the active cursor.
+/// Result of attempting to insert text at the active cursor.
 @derive(Copy, Show, Eq)
 pub enum InjectResult {
     InsertedDirect,
@@ -42,6 +43,7 @@ pub service AudioInput {
 }
 
 pub service Recognizer {
+    fn switch_engine(engine: Engine) fails { DictationError }
     fn start_session(lang: str, beam: u32) -> u64 fails { DictationError }
     fn push(session: u64, pcm: [f32]) -> Vec<AsrEvent> fails { DictationError }
     fn finish(session: u64) -> Vec<AsrEvent> fails { DictationError }
@@ -54,12 +56,14 @@ pub service TextInjector {
 
 pub service StatusUi {
     fn set_state(state: UiState, subtitle: str, last_text: str)
+    fn set_engine(engine: Engine)
     fn notify_result(kind: i32, label: str)
 }
 
 /// Pure dictation state machine driving push-to-talk over typed Blood effects.
 pub struct DictationController {
     pub state: UiState,
+    pub engine: Engine,
     pub lang: str,
     pub beam: u32,
     pub paste: bool,
@@ -70,9 +74,10 @@ pub struct DictationController {
     pub scratch_pcm: Vec<f32>,
 }
 
-pub fn DictationController.new(lang: str, beam: u32, paste: bool) -> DictationController {
+pub fn DictationController.new(lang: str, beam: u32, paste: bool, engine: Engine) -> DictationController {
     DictationController {
         state: UiState.Idle,
+        engine,
         lang: lang.clone(),
         beam,
         paste,
@@ -126,7 +131,7 @@ pub fn DictationController.on_ptt_down(mut c: DictationController) needs { Audio
     c.audio_samples = 0
     c.started_ns = std.perf.now_ns()
     c.state = UiState.Listening
-    StatusUi.set_state(UiState.Listening, "Ouvindo (${c.lang})...", "")
+    StatusUi.set_state(UiState.Listening, "Ouvindo (${c.lang} · ${c.engine.as_str()})...", "")
 }
 
 pub fn DictationController.on_tick(mut c: DictationController) needs { AudioInput, Recognizer, StatusUi } {
@@ -144,6 +149,7 @@ pub fn DictationController.on_tick(mut c: DictationController) needs { AudioInpu
             Recognizer.close_session(sess)
             c.session = .None
             c.state = UiState.Idle
+            StatusUi.notify_result(2, "")
             StatusUi.set_state(UiState.Idle, "Erro na transcrição: $e", "")
         },
     }
@@ -156,12 +162,13 @@ pub fn DictationController.on_ptt_up(mut c: DictationController) needs { AudioIn
     AudioInput.stop()
     let .Some(sess) = c.session else {
         c.state = UiState.Idle
-        StatusUi.set_state(UiState.Idle, "Pronto (${c.lang})", "")
+        StatusUi.notify_result(2, "")
+        StatusUi.set_state(UiState.Idle, "Pronto (${c.lang} · ${c.engine.as_str()})", "")
         return
     }
 
     c.state = UiState.Transcribing
-    StatusUi.set_state(UiState.Transcribing, "Transcrevendo...", "")
+    StatusUi.set_state(UiState.Transcribing, "Transcrevendo (${c.engine.as_str()})...", "")
 
     let finish_ns = std.perf.now_ns()
     let res = try {
@@ -189,7 +196,7 @@ pub fn DictationController.on_ptt_up(mut c: DictationController) needs { AudioIn
     let text = c.transcript.committed_text()
     if text.is_empty() {
         StatusUi.notify_result(2, "")
-        StatusUi.set_state(UiState.Idle, "Pronto (${c.lang}) — nenhuma fala", "")
+        StatusUi.set_state(UiState.Idle, "Pronto (${c.lang} · ${c.engine.as_str()}) — nenhuma fala", "")
         return
     }
 
@@ -197,15 +204,15 @@ pub fn DictationController.on_ptt_up(mut c: DictationController) needs { AudioIn
     let status = match injected {
         .InsertedDirect => {
             StatusUi.notify_result(0, "")
-            "Inserido em ${elapsed_ms} ms (${c.lang})"
+            "Inserido em ${elapsed_ms} ms (${c.lang} · ${c.engine.as_str()})"
         },
         .CopiedFallback => {
             StatusUi.notify_result(1, "Copiado")
-            "Copiado (fallback) em ${elapsed_ms} ms (${c.lang})"
+            "Copiado (fallback) em ${elapsed_ms} ms (${c.lang} · ${c.engine.as_str()})"
         },
         .Failed => {
             StatusUi.notify_result(2, "")
-            "Erro ao inserir (${c.lang})"
+            "Erro ao inserir (${c.lang} · ${c.engine.as_str()})"
         },
     }
     StatusUi.set_state(UiState.Idle, status, text)
@@ -217,6 +224,28 @@ pub fn DictationController.on_lang_change(mut c: DictationController, lang: str)
     }
     c.lang = lang.clone()
     if c.state is .Idle {
-        StatusUi.set_state(UiState.Idle, "Pronto (${c.lang})", "")
+        StatusUi.set_state(UiState.Idle, "Pronto (${c.lang} · ${c.engine.as_str()})", "")
+    }
+}
+
+pub fn DictationController.on_engine_change(mut c: DictationController, engine: Engine) needs { Recognizer, StatusUi } {
+    if !(c.state is .Idle) {
+        StatusUi.set_engine(c.engine)
+        return
+    }
+    if c.engine == engine {
+        return
+    }
+    StatusUi.set_state(UiState.Idle, "Carregando ${engine.as_str()}...", "")
+    try {
+        Recognizer.switch_engine(engine)?
+        c.engine = engine
+        StatusUi.set_engine(engine)
+        StatusUi.set_state(UiState.Idle, "Pronto (${c.lang} · ${c.engine.as_str()})", "")
+    } catch {
+        e => {
+            StatusUi.set_engine(c.engine)
+            StatusUi.set_state(UiState.Idle, "Erro ao trocar motor: $e", "")
+        },
     }
 }

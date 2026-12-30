@@ -1,0 +1,35 @@
+namespace dictation_b
+
+/// Parses newline/comma-separated vocabulary terms into a compact ", "-joined prompt string.
+/// Ignores `#` comment lines and blank entries, deduplicates preserving order, and truncates
+/// cleanly on term boundaries so UTF-8 scalars are never split.
+pub fn parse_vocab(raw: str, max_bytes: u64) -> str {
+    let seen: Set<str> = Set.new()
+    let out = std.text.with_capacity(if max_bytes > 0 { max_bytes } else { 256 })
+
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        for part in trimmed.split(",") {
+            let term = part.trim()
+            if term.is_empty() {
+                continue
+            }
+            if seen.contains(term) {
+                continue
+            }
+            let sep_len: u64 = if out.is_empty() { 0 } else { 2 }
+            if max_bytes > 0 && out.len() + sep_len + term.len() > max_bytes {
+                return out
+            }
+            if !out.is_empty() {
+                out.push(", ")
+            }
+            out.push(term)
+            let _ = seen.insert(term.clone())
+        }
+    }
+    out
+}

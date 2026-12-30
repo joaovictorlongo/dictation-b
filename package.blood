@@ -5,12 +5,21 @@ Package {
     ffi: Ffi {
         symbols: ["db_*"]
         macos: Link {
-            c_sources: ["native/tinyasr_bridge.c", "native/macos_bridge.m"]
+            c_sources: ["native/tinyasr_bridge.c", "native/whisper_bridge.c", "native/macos_bridge.m"]
             include_dirs: ["native", "vendor/include"]
             c_flags: ["-O2", "-Wall", "-Wextra", "-Wno-unused-command-line-argument", "-fobjc-arc"]
-            libs: ["tinyasr"]
+            libs: ["tinyasr", "whisper_all", "c++"]
             lib_dirs: ["vendor/lib"]
-            frameworks: ["AppKit", "AudioToolbox", "CoreGraphics", "ApplicationServices", "Foundation"]
+            frameworks: [
+                "AppKit",
+                "AudioToolbox",
+                "CoreGraphics",
+                "ApplicationServices",
+                "Foundation",
+                "Metal",
+                "MetalKit",
+                "Accelerate",
+            ]
         }
     }
 }

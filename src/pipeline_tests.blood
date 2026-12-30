@@ -12,6 +12,9 @@ priv struct FakeLog {
     pub last_text: str,
     pub result_kind: i32,
     pub result_label: str,
+    pub switched_to: Engine,
+    pub ui_engine: Engine,
+    pub fail_switch: bool,
 }
 
 priv layer FakeAudio(move log: std.sync.Shared<std.sync.Mutex<FakeLog>>): AudioInput {
@@ -42,6 +45,19 @@ priv layer FakeAudio(move log: std.sync.Shared<std.sync.Mutex<FakeLog>>): AudioI
 }
 
 priv layer FakeRecognizer(move log: std.sync.Shared<std.sync.Mutex<FakeLog>>): Recognizer {
+    fn switch_engine(engine: Engine) fails { DictationError } {
+        let should_fail = log.with_mutex { mut g =>
+            if g.fail_switch {
+                true
+            } else {
+                g.switched_to = engine
+                false
+            }
+        }
+        if should_fail {
+            fail .ModelLoad { msg: "modelo ausente" }
+        }
+    }
     fn start_session(_lang: str, _beam: u32) -> u64 {
         42
     }
@@ -99,6 +115,11 @@ priv layer FakeUi(move log: std.sync.Shared<std.sync.Mutex<FakeLog>>): StatusUi 
             }
         }
     }
+    fn set_engine(engine: Engine) {
+        log.with_mutex { mut g =>
+            g.ui_engine = engine
+        }
+    }
     fn notify_result(kind: i32, label: str) {
         log.with_mutex { mut g =>
             g.result_kind = kind
@@ -120,6 +141,9 @@ priv fn new_fake_log() -> FakeLog {
         last_text: "",
         result_kind: -1,
         result_label: "",
+        switched_to: Engine.TinyAsr,
+        ui_engine: Engine.TinyAsr,
+        fail_switch: false,
     }
 }
 
@@ -137,7 +161,7 @@ test "controller push to talk lifecycle" {
         FakeDirectInjector(move s3),
         FakeUi(move s4),
     } {
-        let ctrl = DictationController.new("pt", 4, true)
+        let ctrl = DictationController.new("pt", 4, true, Engine.TinyAsr)
         ctrl.on_ptt_down()
         assert ctrl.state is .Listening
         ctrl.on_tick()
@@ -174,7 +198,7 @@ test "controller falls back to clipboard when direct insert unavailable" {
         FakeFallbackInjector(move s3),
         FakeUi(move s4),
     } {
-        let ctrl = DictationController.new("pt", 4, true)
+        let ctrl = DictationController.new("pt", 4, true, Engine.TinyAsr)
         ctrl.on_ptt_down()
         ctrl.on_tick()
         ctrl.on_ptt_up()
@@ -185,5 +209,36 @@ test "controller falls back to clipboard when direct insert unavailable" {
         assert g.injected_text == "Olá mundo!"
         assert g.result_kind == 1
         assert g.result_label == "Copiado"
+    }
+}
+
+test "controller switches engine and rolls back on failure" {
+    let state = std.sync.Shared.new_mutex(new_fake_log())
+    defer std.sync.Shared.release_mutex(move state)
+
+    let s1 = state.share()
+    let s2 = state.share()
+    let s3 = state.share()
+    let s4 = state.share()
+    provide {
+        FakeAudio(move s1),
+        FakeRecognizer(move s2),
+        FakeDirectInjector(move s3),
+        FakeUi(move s4),
+    } {
+        let ctrl = DictationController.new("pt", 4, true, Engine.TinyAsr)
+        ctrl.on_engine_change(Engine.Whisper)
+        assert ctrl.engine == Engine.Whisper
+
+        state.with_mutex { mut g =>
+            g.fail_switch = true
+        }
+        ctrl.on_engine_change(Engine.TinyAsr)
+        assert ctrl.engine == Engine.Whisper
+    }
+
+    state.with_mutex { mut g =>
+        assert g.switched_to == Engine.Whisper
+        assert g.ui_engine == Engine.Whisper
     }
 }
