@@ -1,0 +1,341 @@
+namespace dictation_b
+
+priv const EV_NONE: i32 = 0
+priv const EV_PTT_DOWN: i32 = 1
+priv const EV_PTT_UP: i32 = 2
+priv const EV_LANG: i32 = 3
+priv const EV_QUIT: i32 = 4
+priv const EV_OPEN_AX: i32 = 5
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        """
+        dictation-b — Ditado offline ultra-leve em pt-BR (Blood + TinyASR CPU/NEON)
+
+        Uso:
+          dictation-b [menubar] [opções]     Inicia o app na barra de menus (Segure ⌥ Direito)
+          dictation-b listen [opções]        Escuta o microfone e imprime transcrição ao vivo
+          dictation-b transcribe <wav>       Transcreve um arquivo WAV 16 kHz (PCM16/Float32)
+          dictation-b bench <wav>            Faz warmup + 5 iterações cronometradas
+          dictation-b langs                  Lista os idiomas suportados pelo modelo .tzf
+
+        Opções:
+          --lang <code>      Idioma do modelo (padrão: pt)
+          --beam <n>         Largura do beam no segundo passo (padrão: 4; 1 = mais rápido)
+          --model <path>     Caminho para o arquivo .tzf
+          --vad <path>       Caminho para o arquivo silero_vad.onnx
+          --no-paste         Apenas copia para o clipboard (não envia Cmd+V)
+        """
+    )
+}
+
+priv fn format_ms_tenths(ns: u64) -> str {
+    let tenths = ns / 100_000
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "${whole}.${frac}"
+}
+
+priv fn format_rtfx(audio_s: f64, wall_ns: u64) -> str {
+    if wall_ns == 0 {
+        return "0.0"
+    }
+    let wall_s = wall_ns.to_f64() / 1_000_000_000.0
+    let rtfx = audio_s / wall_s
+    let tenths = std.f64.round(rtfx * 10.0).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn format_rss_mb() -> str {
+    match std.perf.rss_bytes() {
+        .Some(bytes) => {
+            let tenths = (bytes * 10) / (1024 * 1024)
+            "${tenths / 10}.${tenths % 10}"
+        },
+        .None => "?",
+    }
+}
+
+priv fn run_langs(models_h: u64) -> u8 needs { std.sys.Stdio, NativeSys } {
+    let langs = list_langs(models_h)
+    for l in langs {
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str("$l\n").view_of())?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("erro ao escrever saída: $e")
+                return 1
+            },
+        }
+    }
+    0
+}
+
+priv fn run_transcribe(models_h: u64, cfg: Config, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeSys } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("erro ao ler $path: $e")
+            return 1
+        },
+    }
+    let wav = try {
+        decode_wav(raw.view_of())?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("erro ao decodificar WAV: $e")
+            return 1
+        },
+    }
+
+    let t0 = std.perf.now_ns()
+    let text = try {
+        transcribe_pcm_file(models_h, cfg.lang, cfg.beam, wav.samples.view_of())?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("erro na transcrição: $e")
+            return 1
+        },
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let audio_s = wav.samples.len().to_f64() / 16000.0
+    let audio_ms = (wav.samples.len() * 1000) / 16000
+
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of())?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("erro ao escrever saída: $e")
+            return 1
+        },
+    }
+    std.sys.Stdio.eprintln(
+        "áudio: ${audio_ms} ms | latência: ${format_ms_tenths(elapsed_ns)} ms | RTFx: ${format_rtfx(audio_s, elapsed_ns)}x | RSS: ${format_rss_mb()} MB"
+    )
+    0
+}
+
+priv fn run_bench(models_h: u64, cfg: Config, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeSys } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("erro ao ler $path: $e")
+            return 1
+        },
+    }
+    let wav = try {
+        decode_wav(raw.view_of())?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("erro ao decodificar WAV: $e")
+            return 1
+        },
+    }
+
+    // Warmup pass
+    let warm_text = try {
+        transcribe_pcm_file(models_h, cfg.lang, cfg.beam, wav.samples.view_of())?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("erro no warmup: $e")
+            return 1
+        },
+    }
+
+    let times: Vec<u64> = []
+    for _ in 0..5 {
+        let t0 = std.perf.now_ns()
+        let _ = try {
+            transcribe_pcm_file(models_h, cfg.lang, cfg.beam, wav.samples.view_of())?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("erro na iteração: $e")
+                return 1
+            },
+        }
+        times.push(std.perf.now_ns() - t0)
+    }
+    times.sort()
+    let median_ns = times[2]
+    let audio_s = wav.samples.len().to_f64() / 16000.0
+    let audio_ms = (wav.samples.len() * 1000) / 16000
+
+    std.sys.Stdio.eprintln("texto: $warm_text")
+    std.sys.Stdio.eprintln(
+        "bench (5 runs, beam=${cfg.beam}, lang=${cfg.lang}): áudio ${audio_ms} ms | mediana ${format_ms_tenths(median_ns)} ms | RTFx ${format_rtfx(audio_s, median_ns)}x | RSS ${format_rss_mb()} MB"
+    )
+    0
+}
+
+priv fn run_listen(models_h: u64, cfg: Config) -> u8 needs { std.sys.Stdio, NativeSys } {
+    let err_buf: Vec<u8> = Vec.zeroed_u8(512)
+    let err_slice = err_buf.items.slice_mut(0, 512)
+    let err_len: u64 = 0
+    let lang_bytes = std.bytes.of_str(cfg.lang)
+    let sess = NativeSys.asr_session_new(models_h, lang_bytes.view_of(), cfg.beam, 0, mut err_slice, mut err_len)
+    if sess == 0 {
+        std.sys.Stdio.eprintln("falha ao criar sessão de escuta para '${cfg.lang}'")
+        return 1
+    }
+    defer NativeSys.asr_session_free(sess)
+
+    let rc = NativeSys.audio_start()
+    if rc < 0 {
+        std.sys.Stdio.eprintln("falha ao abrir microfone (OSStatus=$rc)")
+        return 1
+    }
+    defer NativeSys.audio_stop()
+
+    std.sys.Stdio.eprintln("Escutando em '${cfg.lang}' (Ctrl-C para sair)...")
+    let pcm_buf: Vec<f32> = Vec.filled(4096, 0.0)
+    let json_buf: Vec<u8> = Vec.zeroed_u8(262_144)
+    let tr = Transcript.new()
+    let last_printed = ""
+
+    loop {
+        let pslice = pcm_buf.items.slice_mut(0, pcm_buf.len())
+        let n = NativeSys.audio_read(mut pslice)
+        if n > 0 {
+            let jslice = json_buf.items.slice_mut(0, json_buf.len())
+            let jlen: u64 = 0
+            let prc = NativeSys.asr_session_push(sess, pcm_buf.items.slice(0, n), mut jslice, mut jlen)
+            if prc == 0 && jlen > 0 {
+                let events = try {
+                    parse_session_events(json_buf.items.slice(0, jlen))?
+                } catch {
+                    std.json.Bad { .. } => {
+                        std.sys.Stdio.eprintln("aviso: JSON inválido em evento TinyASR")
+                        []
+                    },
+                }
+                for ev in events {
+                    tr.apply(ev)
+                }
+                let live = tr.live_text()
+                if live != last_printed && !live.is_empty() {
+                    last_printed = live.clone()
+                    try {
+                        std.sys.Stdio.write_out(std.bytes.of_str("$live\n").view_of())?
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("erro ao escrever saída: $e")
+                            return 1
+                        },
+                    }
+                }
+            }
+        } else {
+            NativeSys.sleep_ms(16)
+        }
+    }
+    0
+}
+
+priv fn run_menubar(models_h: u64, cfg: Config) -> u8 needs { std.sys.Stdio, NativeSys } {
+    let langs = list_langs(models_h)
+    let langs_nl = std.text.join(langs, "\n")
+    let langs_bytes = std.bytes.of_str(langs_nl)
+    let active_bytes = std.bytes.of_str(cfg.lang)
+    let ui_rc = NativeSys.ui_init(langs_bytes.view_of(), active_bytes.view_of())
+    defer NativeSys.ui_shutdown()
+
+    let _ = NativeSys.check_accessibility(0)
+    if ui_rc != 0 {
+        std.sys.Stdio.eprintln("aviso: CGEventTap inativo; autorize Acessibilidade no menu para usar ⌥ Direito.")
+    }
+
+    provide {
+        AudioInput.Live,
+        Recognizer.Live(models_h),
+        TextInjector.Live,
+        StatusUi.Live,
+    } {
+        let ctrl = DictationController.new(cfg.lang, cfg.beam, cfg.paste)
+        StatusUi.set_state(UiState.Idle, "Pronto (${ctrl.lang}) · RSS ${format_rss_mb()} MB", "")
+
+        let arg_buf: Vec<u8> = Vec.zeroed_u8(64)
+        loop {
+            let timeout_ms: u32 = if ctrl.state is .Listening { 16 } else { 50 }
+            let aslice = arg_buf.items.slice_mut(0, 64)
+            let arg_len: u64 = 0
+            let ev = NativeSys.ui_poll_event(timeout_ms, mut aslice, mut arg_len)
+            if ev == EV_PTT_DOWN {
+                ctrl.on_ptt_down()
+            } else if ev == EV_PTT_UP {
+                ctrl.on_ptt_up()
+            } else if ev == EV_LANG {
+                if arg_len > 0 {
+                    let n = std.num.min(arg_len, 64)
+                    let code = try {
+                        std.bytes.to_str(arg_buf.items.slice(0, n))?
+                    } catch {
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("aviso: código de idioma inválido")
+                            "pt"
+                        },
+                    }
+                    ctrl.on_lang_change(code)
+                }
+            } else if ev == EV_OPEN_AX {
+                let _ = NativeSys.check_accessibility(1)
+            } else if ev == EV_QUIT {
+                break
+            }
+            ctrl.on_tick()
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { NativeSys } {
+        let args = std.os.args()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let env_models = std.sys.Env.var("DICTATION_B_MODELS_DIR")
+
+        let cfg = try {
+            parse_args(args.view_of(), home, env_models)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("argumentos inválidos: $e")
+                print_usage()
+                return 2
+            },
+        }
+
+        if cfg.mode is .Help {
+            print_usage()
+            return 0
+        }
+
+        let load_t0 = std.perf.now_ns()
+        let models_h = try {
+            load_models(cfg.model_path, cfg.vad_path)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("erro ao carregar modelos (${cfg.model_path}): $e")
+                std.sys.Stdio.eprintln("execute ./scripts/setup.sh para compilar TinyASR e baixar os modelos.")
+                return 1
+            },
+        }
+        defer NativeSys.asr_free(models_h)
+        let load_ms = (std.perf.now_ns() - load_t0) / 1_000_000
+
+        match cfg.mode {
+            .Help => 0,
+            .Langs => run_langs(models_h),
+            .Transcribe { path } => run_transcribe(models_h, cfg, path),
+            .Bench { path } => {
+                std.sys.Stdio.eprintln("modelo carregado em ${load_ms} ms")
+                run_bench(models_h, cfg, path)
+            },
+            .Listen => run_listen(models_h, cfg),
+            .Menubar => {
+                std.sys.Stdio.eprintln("dictation-b pronto (modelo carregado em ${load_ms} ms, RSS ${format_rss_mb()} MB)")
+                run_menubar(models_h, cfg)
+            },
+        }
+    }
+}

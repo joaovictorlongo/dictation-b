@@ -1,0 +1,210 @@
+namespace dictation_b
+
+/// Errors produced by the live dictation runtime.
+@derive(Show)
+pub enum DictationError {
+    ModelLoad { msg: str },
+    SessionStart { msg: str },
+    AudioStart { code: i32 },
+    BufferTooSmall { needed: u64 },
+    InvalidHandle,
+    JsonError { msg: str },
+}
+
+/// Result of attempting to inject text at the active cursor.
+@derive(Copy, Show, Eq)
+pub enum InjectResult {
+    Pasted,
+    CopiedOnly,
+    Failed,
+}
+
+/// High-level state reflected in the menu bar indicator.
+@derive(Copy, Show, Eq)
+pub enum UiState {
+    Idle,
+    Listening,
+    Transcribing,
+}
+
+pub fn UiState.to_code(s: UiState) -> i32 {
+    match s {
+        .Idle => 0,
+        .Listening => 1,
+        .Transcribing => 2,
+    }
+}
+
+pub service AudioInput {
+    fn start() fails { DictationError }
+    fn read_chunk(mut out: [f32]) -> u64
+    fn stop()
+}
+
+pub service Recognizer {
+    fn start_session(lang: str, beam: u32) -> u64 fails { DictationError }
+    fn push(session: u64, pcm: [f32]) -> Vec<AsrEvent> fails { DictationError }
+    fn finish(session: u64) -> Vec<AsrEvent> fails { DictationError }
+    fn close_session(session: u64)
+}
+
+pub service TextInjector {
+    fn inject(text: str, paste: bool) -> InjectResult
+}
+
+pub service StatusUi {
+    fn set_state(state: UiState, subtitle: str, last_text: str)
+}
+
+/// Pure dictation state machine driving push-to-talk over typed Blood effects.
+pub struct DictationController {
+    pub state: UiState,
+    pub lang: str,
+    pub beam: u32,
+    pub paste: bool,
+    pub session: Option<u64>,
+    pub transcript: Transcript,
+    pub started_ns: u64,
+    pub audio_samples: u64,
+    pub scratch_pcm: Vec<f32>,
+}
+
+pub fn DictationController.new(lang: str, beam: u32, paste: bool) -> DictationController {
+    DictationController {
+        state: UiState.Idle,
+        lang: lang.clone(),
+        beam,
+        paste,
+        session: .None,
+        transcript: Transcript.new(),
+        started_ns: 0,
+        audio_samples: 0,
+        scratch_pcm: Vec.filled(4096, 0.0),
+    }
+}
+
+priv fn drain_audio(mut c: DictationController, sess: u64) needs { AudioInput, Recognizer } fails { DictationError } {
+    loop {
+        let slice = c.scratch_pcm.items.slice_mut(0, c.scratch_pcm.len())
+        let n = AudioInput.read_chunk(mut slice)
+        if n == 0 {
+            break
+        }
+        c.audio_samples += n
+        let pcm = c.scratch_pcm.items.slice(0, n)
+        let events = Recognizer.push(sess, pcm)?
+        for ev in events {
+            c.transcript.apply(ev)
+        }
+    }
+}
+
+pub fn DictationController.on_ptt_down(mut c: DictationController) needs { AudioInput, Recognizer, StatusUi } {
+    if !(c.state is .Idle) {
+        return
+    }
+    let sess = try {
+        Recognizer.start_session(c.lang, c.beam)?
+    } catch {
+        e => {
+            StatusUi.set_state(UiState.Idle, "Erro ao iniciar sessão: $e", "")
+            return
+        },
+    }
+    try {
+        AudioInput.start()?
+    } catch {
+        e => {
+            Recognizer.close_session(sess)
+            StatusUi.set_state(UiState.Idle, "Erro no microfone: $e", "")
+            return
+        },
+    }
+    c.session = .Some(sess)
+    c.transcript.clear()
+    c.audio_samples = 0
+    c.started_ns = std.perf.now_ns()
+    c.state = UiState.Listening
+    StatusUi.set_state(UiState.Listening, "Ouvindo (${c.lang})...", "")
+}
+
+pub fn DictationController.on_tick(mut c: DictationController) needs { AudioInput, Recognizer, StatusUi } {
+    if !(c.state is .Listening) {
+        return
+    }
+    let .Some(sess) = c.session else {
+        return
+    }
+    try {
+        drain_audio(mut c, sess)?
+    } catch {
+        e => {
+            AudioInput.stop()
+            Recognizer.close_session(sess)
+            c.session = .None
+            c.state = UiState.Idle
+            StatusUi.set_state(UiState.Idle, "Erro na transcrição: $e", "")
+        },
+    }
+}
+
+pub fn DictationController.on_ptt_up(mut c: DictationController) needs { AudioInput, Recognizer, TextInjector, StatusUi } {
+    if !(c.state is .Listening) {
+        return
+    }
+    AudioInput.stop()
+    let .Some(sess) = c.session else {
+        c.state = UiState.Idle
+        StatusUi.set_state(UiState.Idle, "Pronto (${c.lang})", "")
+        return
+    }
+
+    c.state = UiState.Transcribing
+    StatusUi.set_state(UiState.Transcribing, "Transcrevendo...", "")
+
+    let finish_ns = std.perf.now_ns()
+    let res = try {
+        drain_audio(mut c, sess)?
+        let final_events = Recognizer.finish(sess)?
+        for ev in final_events {
+            c.transcript.apply(ev)
+        }
+        ""
+    } catch {
+        e => "$e",
+    }
+
+    Recognizer.close_session(sess)
+    c.session = .None
+    c.state = UiState.Idle
+
+    if !res.is_empty() {
+        StatusUi.set_state(UiState.Idle, "Erro: $res", "")
+        return
+    }
+
+    let elapsed_ms = (std.perf.now_ns() - finish_ns) / 1_000_000
+    let text = c.transcript.committed_text()
+    if text.is_empty() {
+        StatusUi.set_state(UiState.Idle, "Pronto (${c.lang}) — nenhuma fala", "")
+        return
+    }
+
+    let injected = TextInjector.inject(text, c.paste)
+    let status = match injected {
+        .Pasted => "Colado em ${elapsed_ms} ms (${c.lang})",
+        .CopiedOnly => "Copiado em ${elapsed_ms} ms (${c.lang})",
+        .Failed => "Erro ao copiar (${c.lang})",
+    }
+    StatusUi.set_state(UiState.Idle, status, text)
+}
+
+pub fn DictationController.on_lang_change(mut c: DictationController, lang: str) needs { StatusUi } {
+    if lang.is_empty() {
+        return
+    }
+    c.lang = lang.clone()
+    if c.state is .Idle {
+        StatusUi.set_state(UiState.Idle, "Pronto (${c.lang})", "")
+    }
+}

@@ -1,0 +1,11 @@
+third_party/
+vendor/lib/
+build/
+dist/
+*.tzf
+*.tzf.gz
+*.onnx
+*.onnx.gz
+*.wav
+*.aiff
+.DS_Store

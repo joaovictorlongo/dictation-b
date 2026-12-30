@@ -1,0 +1,79 @@
+namespace dictation_b
+
+/// Native C/Objective-C bridge wrapping TinyASR (CPU/NEON + GCD) and macOS
+/// AudioToolbox, Accessibility paste, and NSStatusItem + CGEventTap menu bar UI.
+pub extern service NativeSys {
+    fn asr_load(
+        asr_path: [u8],
+        vad_path: [u8],
+        mut err_buf: [u8],
+        mut out_err_len: u64,
+    ) -> u64 = "db_asr_load";
+
+    fn asr_free(models_h: u64) = "db_asr_free";
+    fn asr_chunk_ms(models_h: u64) -> u32 = "db_asr_chunk_ms";
+    fn asr_lang_count(models_h: u64) -> u32 = "db_asr_lang_count";
+
+    fn asr_lang_at(
+        models_h: u64,
+        idx: u32,
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "db_asr_lang_at";
+
+    fn asr_session_new(
+        models_h: u64,
+        lang: [u8],
+        beam: u32,
+        low_cpu: i32,
+        mut err_buf: [u8],
+        mut out_err_len: u64,
+    ) -> u64 = "db_asr_session_new";
+
+    fn asr_session_push(
+        sess_h: u64,
+        pcm: [f32],
+        mut out_json: [u8],
+        mut out_len: u64,
+    ) -> i32 = "db_asr_session_push";
+
+    fn asr_session_finish(
+        sess_h: u64,
+        mut out_json: [u8],
+        mut out_len: u64,
+    ) -> i32 = "db_asr_session_finish";
+
+    fn asr_session_free(sess_h: u64) = "db_asr_session_free";
+
+    fn asr_file_new(
+        models_h: u64,
+        lang: [u8],
+        beam: u32,
+        mut err_buf: [u8],
+        mut out_err_len: u64,
+    ) -> u64 = "db_asr_file_new";
+
+    fn asr_file_push(file_h: u64, pcm: [f32]) = "db_asr_file_push";
+    fn asr_file_finish(file_h: u64) = "db_asr_file_finish";
+
+    fn asr_file_next(
+        file_h: u64,
+        mut out_json: [u8],
+        mut out_len: u64,
+    ) -> i32 = "db_asr_file_next";
+
+    fn asr_file_free(file_h: u64) = "db_asr_file_free";
+
+    fn audio_start() -> i32 = "db_audio_start";
+    fn audio_read(mut out_pcm: [f32]) -> u64 = "db_audio_read";
+    fn audio_stop() = "db_audio_stop";
+    fn sleep_ms(ms: u32) = "db_sleep_ms";
+
+    fn check_accessibility(prompt: i32) -> i32 = "db_check_accessibility";
+    fn inject_text(text: [u8], do_paste: i32) -> i32 = "db_inject_text";
+
+    fn ui_init(langs_nl: [u8], active_lang: [u8]) -> i32 = "db_ui_init";
+    fn ui_poll_event(timeout_ms: u32, mut out_arg: [u8], mut out_arg_len: u64) -> i32 = "db_ui_poll_event";
+    fn ui_set_state(state: i32, subtitle: [u8], last_text: [u8]) = "db_ui_set_state";
+    fn ui_shutdown() = "db_ui_shutdown";
+}

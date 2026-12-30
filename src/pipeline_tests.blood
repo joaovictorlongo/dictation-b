@@ -1,0 +1,136 @@
+namespace dictation_b
+
+priv struct FakeLog {
+    pub started: bool,
+    pub stopped: bool,
+    pub audio_delivered: bool,
+    pub push_samples: u64,
+    pub closed_session: u64,
+    pub injected_text: str,
+    pub injected_paste: bool,
+    pub last_state: UiState,
+    pub last_text: str,
+}
+
+priv layer FakeAudio(move log: std.sync.Shared<std.sync.Mutex<FakeLog>>): AudioInput {
+    fn start() {
+        log.with_mutex { mut g =>
+            g.started = true
+        }
+    }
+    fn read_chunk(mut out: [f32]) -> u64 {
+        let count: u64 = 0
+        log.with_mutex { mut g =>
+            if !g.audio_delivered {
+                g.audio_delivered = true
+                let n = std.num.min(4, out.len())
+                for i in 0..n {
+                    out[i] = 0.1
+                }
+                count = n
+            }
+        }
+        count
+    }
+    fn stop() {
+        log.with_mutex { mut g =>
+            g.stopped = true
+        }
+    }
+}
+
+priv layer FakeRecognizer(move log: std.sync.Shared<std.sync.Mutex<FakeLog>>): Recognizer {
+    fn start_session(_lang: str, _beam: u32) -> u64 {
+        42
+    }
+    fn push(_session: u64, pcm: [f32]) -> Vec<AsrEvent> {
+        let n = pcm.len()
+        log.with_mutex { mut g =>
+            g.push_samples += n
+        }
+        [AsrEvent.Partial {
+            open: [Word { text: "olá", start: 0.0, end: 0.2, join: false }],
+            tail: [],
+        }]
+    }
+    fn finish(_session: u64) -> Vec<AsrEvent> {
+        [AsrEvent.Commit {
+            words: [
+                Word { text: "Olá", start: 0.0, end: 0.2, join: false },
+                Word { text: "mundo!", start: 0.2, end: 0.6, join: false },
+            ],
+        }]
+    }
+    fn close_session(session: u64) {
+        log.with_mutex { mut g =>
+            g.closed_session = session
+        }
+    }
+}
+
+priv layer FakeInjector(move log: std.sync.Shared<std.sync.Mutex<FakeLog>>): TextInjector {
+    fn inject(text: str, paste: bool) -> InjectResult {
+        log.with_mutex { mut g =>
+            g.injected_text = text.clone()
+            g.injected_paste = paste
+        }
+        InjectResult.Pasted
+    }
+}
+
+priv layer FakeUi(move log: std.sync.Shared<std.sync.Mutex<FakeLog>>): StatusUi {
+    fn set_state(state: UiState, _subtitle: str, last_text: str) {
+        log.with_mutex { mut g =>
+            g.last_state = state
+            if !last_text.is_empty() {
+                g.last_text = last_text.clone()
+            }
+        }
+    }
+}
+
+test "controller push to talk lifecycle" {
+    let state = std.sync.Shared.new_mutex(FakeLog {
+        started: false,
+        stopped: false,
+        audio_delivered: false,
+        push_samples: 0,
+        closed_session: 0,
+        injected_text: "",
+        injected_paste: false,
+        last_state: UiState.Idle,
+        last_text: "",
+    })
+    defer std.sync.Shared.release_mutex(move state)
+
+    let s1 = state.share()
+    let s2 = state.share()
+    let s3 = state.share()
+    let s4 = state.share()
+    provide {
+        FakeAudio(move s1),
+        FakeRecognizer(move s2),
+        FakeInjector(move s3),
+        FakeUi(move s4),
+    } {
+        let ctrl = DictationController.new("pt", 4, true)
+        ctrl.on_ptt_down()
+        assert ctrl.state is .Listening
+        ctrl.on_tick()
+        ctrl.on_ptt_up()
+        assert ctrl.state is .Idle
+        ctrl.on_lang_change("en")
+        assert ctrl.lang == "en"
+    }
+
+    state.with_mutex { mut g =>
+        assert g.started
+        assert g.stopped
+        assert g.push_samples == 4
+        assert g.closed_session == 42
+        assert g.injected_text == "Olá mundo!"
+        assert g.injected_paste
+        assert g.last_text == "Olá mundo!"
+        assert g.last_state is .Idle
+    }
+}

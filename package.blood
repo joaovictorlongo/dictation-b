@@ -1,0 +1,16 @@
+Package {
+    name: "dictation_b"
+    version: "0.1.0"
+    entry: "dictation_b.main"
+    ffi: Ffi {
+        symbols: ["db_*"]
+        macos: Link {
+            c_sources: ["native/tinyasr_bridge.c", "native/macos_bridge.m"]
+            include_dirs: ["native", "vendor/include"]
+            c_flags: ["-O2", "-Wall", "-Wextra", "-Wno-unused-command-line-argument", "-fobjc-arc"]
+            libs: ["tinyasr"]
+            lib_dirs: ["vendor/lib"]
+            frameworks: ["AppKit", "AudioToolbox", "CoreGraphics", "ApplicationServices", "Foundation"]
+        }
+    }
+}

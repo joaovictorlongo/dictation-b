@@ -1,0 +1,190 @@
+namespace dictation_b
+
+/// A single recognized word with timestamps in seconds.
+pub struct Word {
+    pub text: str,
+    pub start: f64,
+    pub end: f64,
+    pub join: bool,
+}
+
+/// Streaming event emitted by TinyASR sessions.
+pub enum AsrEvent {
+    Commit { words: Vec<Word> },
+    Replace { words: Vec<Word> },
+    Partial { open: Vec<Word>, tail: Vec<Word> },
+    EndOfTurn { at: f64, prob: f64 },
+}
+
+/// Incremental transcript combining finalized words and current live hypothesis.
+pub struct Transcript {
+    pub committed: Vec<Word>,
+    pub partial: Vec<Word>,
+}
+
+pub fn Transcript.new() -> Transcript {
+    Transcript { committed: [], partial: [] }
+}
+
+pub fn Transcript.clear(mut t: Transcript) {
+    t.committed.clear()
+    t.partial.clear()
+}
+
+pub fn Transcript.apply(mut t: Transcript, ev: AsrEvent) {
+    match ev {
+        .Commit { words } => {
+            for w in words {
+                t.committed.push(w.clone())
+            }
+            t.partial.clear()
+        },
+        .Replace { words } => {
+            t.committed = words.clone()
+            t.partial.clear()
+        },
+        .Partial { open, tail } => {
+            t.partial.clear()
+            for w in open {
+                t.partial.push(w.clone())
+            }
+            for w in tail {
+                t.partial.push(w.clone())
+            }
+        },
+        .EndOfTurn { .. } => {},
+    }
+}
+
+pub fn Transcript.committed_text(t: Transcript) -> str {
+    format_words(t.committed.view_of())
+}
+
+pub fn Transcript.live_text(t: Transcript) -> str {
+    let base = format_words(t.committed.view_of())
+    let p = format_words(t.partial.view_of())
+    if base.is_empty() {
+        return p
+    }
+    if p.is_empty() {
+        return base
+    }
+    let out = base
+    if needs_leading_space(p) {
+        out.push(" ")
+    }
+    out.push(p)
+    out
+}
+
+priv fn parse_word(c: std.json.Cursor) -> Word fails { std.json.Bad } {
+    let text = c.str_or("text", "")?
+    let start = c.f64_or("start", 0.0)?
+    let end = c.f64_or("end", start)?
+    let join = c.bool_or("join", false)?
+    Word { text, start, end, join }
+}
+
+priv fn parse_word_array(c: std.json.Cursor) -> Vec<Word> fails { std.json.Bad } {
+    let words: Vec<Word> = []
+    let cur = c
+    loop {
+        let next = cur.next_elem()?
+        match next {
+            .Some(item) => {
+                words.push(parse_word(item)?)
+            },
+            .None => break,
+        }
+    }
+    words
+}
+
+/// Parses the JSON array returned by `tinyasr_session_push` / `tinyasr_session_finish`.
+pub fn parse_session_events(json_bytes: [u8]) -> Vec<AsrEvent> fails { std.json.Bad } {
+    let events: Vec<AsrEvent> = []
+    if json_bytes.len() == 0 {
+        return events
+    }
+    let root = std.json.Cursor.new(json_bytes)
+    loop {
+        let next = root.next_elem()?
+        match next {
+            .None => break,
+            .Some(item) => {
+                let kind = item.str_or("type", "")?
+                if kind == "commit" {
+                    let words = match item.opt_field("words")? {
+                        .Some(arr) => parse_word_array(arr)?,
+                        .None => [],
+                    }
+                    events.push(AsrEvent.Commit { words })
+                } else if kind == "replace" {
+                    let words = match item.opt_field("words")? {
+                        .Some(arr) => parse_word_array(arr)?,
+                        .None => [],
+                    }
+                    events.push(AsrEvent.Replace { words })
+                } else if kind == "partial" {
+                    let open = match item.opt_field("open")? {
+                        .Some(arr) => parse_word_array(arr)?,
+                        .None => [],
+                    }
+                    let tail = match item.opt_field("tail")? {
+                        .Some(arr) => parse_word_array(arr)?,
+                        .None => [],
+                    }
+                    events.push(AsrEvent.Partial { open, tail })
+                } else if kind == "eou" {
+                    let at = item.f64_or("at", 0.0)?
+                    let prob = item.f64_or("p", 0.0)?
+                    events.push(AsrEvent.EndOfTurn { at, prob })
+                }
+            },
+        }
+    }
+    events
+}
+
+/// Parses the JSON array returned by `tinyasr_file_next`.
+pub fn parse_file_words(json_bytes: [u8]) -> Vec<Word> fails { std.json.Bad } {
+    if json_bytes.len() == 0 {
+        return []
+    }
+    let root = std.json.Cursor.new(json_bytes)
+    parse_word_array(root)?
+}
+
+priv fn needs_leading_space(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let b = text.byte(0)
+    if b == ',' || b == '.' || b == '!' || b == '?' || b == ';' || b == ':' || b == ')' || b == ']' || b == '}' || b == '\n' || b == '\r' || b == ' ' {
+        return false
+    }
+    true
+}
+
+priv fn ends_with_whitespace(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let b = s.byte(s.len() - 1)
+    b == ' ' || b == '\n' || b == '\r' || b == '\t'
+}
+
+/// Formats recognized words into readable text with natural punctuation spacing.
+pub fn format_words(words: [Word]) -> str {
+    let out = std.text.with_capacity(words.len() * 8)
+    for w in words {
+        if w.text.is_empty() {
+            continue
+        }
+        if !out.is_empty() && !w.join && !ends_with_whitespace(out) && needs_leading_space(w.text) {
+            out.push(" ")
+        }
+        out.push(w.text)
+    }
+    out.trim()
+}

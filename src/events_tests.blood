@@ -1,0 +1,33 @@
+namespace dictation_b
+
+test "parse commit and partial events with pt-BR diacritics" {
+    let raw = r#"[{"type":"commit","words":[{"text":"Olá,","start":0.1,"end":0.4},{"text":"ação","start":0.5,"end":0.8},{"text":"portuguesa","start":0.9,"end":1.4}]},{"type":"partial","open":[{"text":"não","start":1.5,"end":1.7}],"tail":[{"text":"é","start":1.8,"end":1.9},{"text":"?","start":1.9,"end":2.0}]}]"#
+    let events = parse_session_events(std.bytes.of_str(raw).view_of())?
+    assert events.len() == 2
+
+    let tr = Transcript.new()
+    for ev in events {
+        tr.apply(ev)
+    }
+    assert tr.committed_text() == "Olá, ação portuguesa"
+    assert tr.live_text() == "Olá, ação portuguesa não é?"
+}
+
+test "parse replace and join flags" {
+    let raw = r#"[{"type":"commit","words":[{"text":"Oi","start":0.0,"end":0.2}]},{"type":"replace","words":[{"text":"auto","start":0.0,"end":0.2},{"text":"-falante","start":0.2,"end":0.5,"join":true},{"text":"!","start":0.5,"end":0.6}]},{"type":"eou","at":0.6,"p":0.95}]"#
+    let events = parse_session_events(std.bytes.of_str(raw).view_of())?
+    assert events.len() == 3
+
+    let tr = Transcript.new()
+    for ev in events {
+        tr.apply(ev)
+    }
+    assert tr.committed_text() == "auto-falante!"
+}
+
+test "parse file words json" {
+    let raw = r#"[{"text":"Teste","start":0.0,"end":0.3},{"text":"rápido","start":0.3,"end":0.6},{"text":".","start":0.6,"end":0.7}]"#
+    let words = parse_file_words(std.bytes.of_str(raw).view_of())?
+    assert words.len() == 3
+    assert format_words(words.view_of()) == "Teste rápido."
+}

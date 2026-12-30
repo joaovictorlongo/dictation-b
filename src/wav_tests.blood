@@ -1,0 +1,102 @@
+namespace dictation_b
+
+priv fn make_wav_pcm16(channels: u16, sample_rate: u32, samples: [i16], with_extra_chunk: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(0) // placeholder
+    b.push_str("WAVE")
+
+    b.push_str("fmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1) // PCM
+    b.push_u16_le(channels)
+    b.push_u32_le(sample_rate)
+    let byte_rate = sample_rate * channels.to_u32() * 2
+    b.push_u32_le(byte_rate)
+    b.push_u16_le(channels * 2)
+    b.push_u16_le(16)
+
+    if with_extra_chunk {
+        b.push_str("JUNK")
+        b.push_u32_le(3) // odd size to test RIFF padding
+        b.push_byte(1)
+        b.push_byte(2)
+        b.push_byte(3)
+        b.push_byte(0)
+    }
+
+    b.push_str("data")
+    b.push_u32_le((samples.len() * 2).to_u32())
+    for s in samples {
+        b.push_u16_le(s.to_u32().to_u16())
+    }
+
+    let total = (b.len() - 8).to_u32()
+    b.put_u32_le(4, total)
+    b.into_vec()
+}
+
+priv fn make_wav_float32(sample_rate: u32, values: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(0)
+    b.push_str("WAVE")
+
+    b.push_str("fmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(3) // IEEE float
+    b.push_u16_le(1)
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(sample_rate * 4)
+    b.push_u16_le(4)
+    b.push_u16_le(32)
+
+    b.push_str("data")
+    b.push_u32_le((values.len() * 4).to_u32())
+    for v in values {
+        b.push_u32_le(std.f32.to_bits(v))
+    }
+
+    b.put_u32_le(4, (b.len() - 8).to_u32())
+    b.into_vec()
+}
+
+test "decode pcm16 mono wav with odd junk chunk" {
+    let samples: Vec<i16> = [0, 16384, -16384]
+    let bytes = make_wav_pcm16(1, 16000, samples.view_of(), true)
+    let wav = decode_wav(bytes.view_of())?
+    assert wav.sample_rate == 16000
+    assert wav.samples.len() == 3
+    assert wav.samples[0] == 0.0
+    assert wav.samples[1] == 0.5
+    assert wav.samples[2] == -0.5
+}
+
+test "decode pcm16 stereo wav averages to mono" {
+    let samples: Vec<i16> = [16384, 0, -16384, 16384]
+    let bytes = make_wav_pcm16(2, 16000, samples.view_of(), false)
+    let wav = decode_wav(bytes.view_of())?
+    assert wav.samples.len() == 2
+    assert wav.samples[0] == 0.25
+    assert wav.samples[1] == 0.0
+}
+
+test "decode float32 mono wav" {
+    let values: Vec<f32> = [0.25, -0.75]
+    let bytes = make_wav_float32(16000, values.view_of())
+    let wav = decode_wav(bytes.view_of())?
+    assert wav.samples.len() == 2
+    assert wav.samples[0] == 0.25
+    assert wav.samples[1] == -0.75
+}
+
+test "reject wrong sample rate and bad header" {
+    let samples: Vec<i16> = [0, 0]
+    let bad_rate = make_wav_pcm16(1, 44100, samples.view_of(), false)
+    let r1 = try decode_wav(bad_rate.view_of())
+    assert r1.is_err()
+
+    let bad_hdr: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    let r2 = try decode_wav(bad_hdr.view_of())
+    assert r2.is_err()
+}

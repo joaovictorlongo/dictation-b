@@ -1,0 +1,127 @@
+namespace dictation_b
+
+/// Failure decoding a RIFF/WAVE audio file.
+@derive(Copy, Show, Eq)
+pub enum WavError {
+    TooShort,
+    BadHeader,
+    UnsupportedFormat { format: u16 },
+    UnsupportedSampleRate { rate: u32 },
+    UnsupportedChannels { channels: u16 },
+    UnsupportedBits { bits: u16 },
+    MissingData,
+}
+
+/// Decoded mono float32 audio normalized to [-1.0, 1.0].
+pub struct WavAudio {
+    pub sample_rate: u32,
+    pub samples: Vec<f32>,
+}
+
+priv fn eq_fourcc(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    bytes[at] == a && bytes[at + 1] == b && bytes[at + 2] == c && bytes[at + 3] == d
+}
+
+/// Decodes a 16 kHz RIFF/WAVE buffer (PCM16 or IEEE float32, mono or stereo averaged to mono).
+pub fn decode_wav(bytes: [u8]) -> WavAudio fails { WavError } {
+    if bytes.len() < 12 {
+        fail .TooShort
+    }
+    if !eq_fourcc(bytes, 0, 'R', 'I', 'F', 'F') || !eq_fourcc(bytes, 8, 'W', 'A', 'V', 'E') {
+        fail .BadHeader
+    }
+
+    let got_fmt = false
+    let audio_format: u16 = 0
+    let channels: u16 = 0
+    let sample_rate: u32 = 0
+    let bits_per_sample: u16 = 0
+
+    let data_start: u64 = 0
+    let data_len: u64 = 0
+    let got_data = false
+
+    let pos: u64 = 12
+    while pos + 8 <= bytes.len() {
+        let chunk_size = std.bytes.load_u32_le(bytes, pos + 4).to_u64()
+        let payload = pos + 8
+        if payload + chunk_size > bytes.len() {
+            fail .BadHeader
+        }
+        if eq_fourcc(bytes, pos, 'f', 'm', 't', ' ') {
+            if chunk_size < 16 {
+                fail .BadHeader
+            }
+            audio_format = std.bytes.load_u16_le(bytes, payload)
+            channels = std.bytes.load_u16_le(bytes, payload + 2)
+            sample_rate = std.bytes.load_u32_le(bytes, payload + 4)
+            bits_per_sample = std.bytes.load_u16_le(bytes, payload + 14)
+            got_fmt = true
+        } else if eq_fourcc(bytes, pos, 'd', 'a', 't', 'a') {
+            data_start = payload
+            data_len = chunk_size
+            got_data = true
+        }
+        // Chunks are padded to even byte boundaries in RIFF.
+        let padded = chunk_size + (chunk_size & 1)
+        pos = payload + padded
+    }
+
+    if !got_fmt {
+        fail .BadHeader
+    }
+    if !got_data {
+        fail .MissingData
+    }
+    if sample_rate != 16000 {
+        fail .UnsupportedSampleRate { rate: sample_rate }
+    }
+    if channels != 1 && channels != 2 {
+        fail .UnsupportedChannels { channels }
+    }
+
+    let ch = channels.to_u64()
+    if audio_format == 1 {
+        if bits_per_sample != 16 {
+            fail .UnsupportedBits { bits: bits_per_sample }
+        }
+        let frame_bytes = ch * 2
+        let frames = data_len / frame_bytes
+        let out: Vec<f32> = Vec.with_capacity(frames)
+        for i in 0..frames {
+            let off = data_start + i * frame_bytes
+            if ch == 1 {
+                let s = std.bytes.load_i16_le(bytes, off).to_f32() / 32768.0
+                out.push(s)
+            } else {
+                let l = std.bytes.load_i16_le(bytes, off).to_f32()
+                let r = std.bytes.load_i16_le(bytes, off + 2).to_f32()
+                out.push((l + r) * 0.5 / 32768.0)
+            }
+        }
+        return WavAudio { sample_rate, samples: out }
+    }
+
+    if audio_format == 3 {
+        if bits_per_sample != 32 {
+            fail .UnsupportedBits { bits: bits_per_sample }
+        }
+        let frame_bytes = ch * 4
+        let frames = data_len / frame_bytes
+        let out: Vec<f32> = Vec.with_capacity(frames)
+        for i in 0..frames {
+            let off = data_start + i * frame_bytes
+            if ch == 1 {
+                let bits = std.bytes.load_u32_le(bytes, off)
+                out.push(std.f32.from_bits(bits))
+            } else {
+                let l = std.f32.from_bits(std.bytes.load_u32_le(bytes, off))
+                let r = std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 4))
+                out.push((l + r) * 0.5)
+            }
+        }
+        return WavAudio { sample_rate, samples: out }
+    }
+
+    fail .UnsupportedFormat { format: audio_format }
+}
