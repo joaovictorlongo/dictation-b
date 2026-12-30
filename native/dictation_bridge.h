@@ -46,7 +46,7 @@ void db_audio_stop(void);
 void db_sleep_ms(uint32_t ms);
 
 int32_t db_check_accessibility(int32_t prompt);
-int32_t db_inject_text(const uint8_t *text, size_t text_len, int32_t do_paste);
+int32_t db_inject_text(const uint8_t *text, size_t text_len, int32_t allow_direct);
 
 int32_t db_ui_init(const uint8_t *langs_nl, size_t langs_len,
                    const uint8_t *active_lang, size_t active_len);
@@ -55,6 +55,7 @@ int32_t db_ui_poll_event(uint32_t timeout_ms,
 void db_ui_set_state(int32_t state,
                      const uint8_t *subtitle, size_t subtitle_len,
                      const uint8_t *last_text, size_t last_len);
+void db_ui_notify_result(int32_t kind, const uint8_t *label, size_t label_len);
 void db_ui_shutdown(void);
 
 #ifdef __cplusplus

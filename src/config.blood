@@ -73,7 +73,7 @@ pub fn parse_args(args: [str], home: str, env_models_dir: Option<str>) -> Config
             if i + 1 >= args.len() { fail .MissingArg { flag: "--vad" } }
             vad_path = args[i + 1].clone()
             i += 2
-        } else if a == "--no-paste" {
+        } else if a == "--no-paste" || a == "--clipboard-only" {
             paste = false
             i += 1
         } else if a == "menubar" && !mode_set {

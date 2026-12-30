@@ -75,5 +75,6 @@ pub extern service NativeSys {
     fn ui_init(langs_nl: [u8], active_lang: [u8]) -> i32 = "db_ui_init";
     fn ui_poll_event(timeout_ms: u32, mut out_arg: [u8], mut out_arg_len: u64) -> i32 = "db_ui_poll_event";
     fn ui_set_state(state: i32, subtitle: [u8], last_text: [u8]) = "db_ui_set_state";
+    fn ui_notify_result(kind: i32, label: [u8]) = "db_ui_notify_result";
     fn ui_shutdown() = "db_ui_shutdown";
 }

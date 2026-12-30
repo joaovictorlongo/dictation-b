@@ -14,8 +14,8 @@ pub enum DictationError {
 /// Result of attempting to inject text at the active cursor.
 @derive(Copy, Show, Eq)
 pub enum InjectResult {
-    Pasted,
-    CopiedOnly,
+    InsertedDirect,
+    CopiedFallback,
     Failed,
 }
 
@@ -54,6 +54,7 @@ pub service TextInjector {
 
 pub service StatusUi {
     fn set_state(state: UiState, subtitle: str, last_text: str)
+    fn notify_result(kind: i32, label: str)
 }
 
 /// Pure dictation state machine driving push-to-talk over typed Blood effects.
@@ -179,6 +180,7 @@ pub fn DictationController.on_ptt_up(mut c: DictationController) needs { AudioIn
     c.state = UiState.Idle
 
     if !res.is_empty() {
+        StatusUi.notify_result(2, "")
         StatusUi.set_state(UiState.Idle, "Erro: $res", "")
         return
     }
@@ -186,15 +188,25 @@ pub fn DictationController.on_ptt_up(mut c: DictationController) needs { AudioIn
     let elapsed_ms = (std.perf.now_ns() - finish_ns) / 1_000_000
     let text = c.transcript.committed_text()
     if text.is_empty() {
+        StatusUi.notify_result(2, "")
         StatusUi.set_state(UiState.Idle, "Pronto (${c.lang}) — nenhuma fala", "")
         return
     }
 
     let injected = TextInjector.inject(text, c.paste)
     let status = match injected {
-        .Pasted => "Colado em ${elapsed_ms} ms (${c.lang})",
-        .CopiedOnly => "Copiado em ${elapsed_ms} ms (${c.lang})",
-        .Failed => "Erro ao copiar (${c.lang})",
+        .InsertedDirect => {
+            StatusUi.notify_result(0, "")
+            "Inserido em ${elapsed_ms} ms (${c.lang})"
+        },
+        .CopiedFallback => {
+            StatusUi.notify_result(1, "Copiado")
+            "Copiado (fallback) em ${elapsed_ms} ms (${c.lang})"
+        },
+        .Failed => {
+            StatusUi.notify_result(2, "")
+            "Erro ao inserir (${c.lang})"
+        },
     }
     StatusUi.set_state(UiState.Idle, status, text)
 }

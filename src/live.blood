@@ -193,12 +193,12 @@ pub layer Recognizer.Live(models_h: u64): Recognizer needs { NativeSys } {
 pub layer TextInjector.Live: TextInjector needs { NativeSys } {
     fn inject(text: str, paste: bool) -> InjectResult {
         let bytes = std.bytes.of_str(text)
-        let do_paste: i32 = if paste { 1 } else { 0 }
-        let rc = NativeSys.inject_text(bytes.view_of(), do_paste)
+        let allow_direct: i32 = if paste { 1 } else { 0 }
+        let rc = NativeSys.inject_text(bytes.view_of(), allow_direct)
         if rc == 0 {
-            InjectResult.Pasted
+            InjectResult.InsertedDirect
         } else if rc == 1 {
-            InjectResult.CopiedOnly
+            InjectResult.CopiedFallback
         } else {
             InjectResult.Failed
         }
@@ -210,5 +210,9 @@ pub layer StatusUi.Live: StatusUi needs { NativeSys } {
         let sub_b = std.bytes.of_str(subtitle)
         let last_b = std.bytes.of_str(last_text)
         NativeSys.ui_set_state(state.to_code(), sub_b.view_of(), last_b.view_of())
+    }
+    fn notify_result(kind: i32, label: str) {
+        let label_b = std.bytes.of_str(label)
+        NativeSys.ui_notify_result(kind, label_b.view_of())
     }
 }
