@@ -24,7 +24,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
           --beam <n>         Largura do beam no segundo passo (padrão: 4; 1 = mais rápido)
           --model <path>     Caminho para o arquivo .tzf
           --vad <path>       Caminho para o arquivo silero_vad.onnx
-          --no-paste         Apenas copia para o clipboard (não envia Cmd+V)
+          --clipboard-only   Apenas copia para o clipboard (alias: --no-paste)
+          --no-paste         Desativa inserção direta no cursor e usa apenas clipboard
         """
     )
 }
@@ -241,9 +242,12 @@ priv fn run_menubar(models_h: u64, cfg: Config) -> u8 needs { std.sys.Stdio, Nat
     let ui_rc = NativeSys.ui_init(langs_bytes.view_of(), active_bytes.view_of())
     defer NativeSys.ui_shutdown()
 
-    let _ = NativeSys.check_accessibility(0)
+    if NativeSys.check_accessibility(0) == 0 {
+        let _ = NativeSys.check_accessibility(1)
+        std.sys.Stdio.eprintln("aviso: autorize Acessibilidade para inserção direta no cursor e atalho ⌥ Direito.")
+    }
     if ui_rc != 0 {
-        std.sys.Stdio.eprintln("aviso: CGEventTap inativo; autorize Acessibilidade no menu para usar ⌥ Direito.")
+        std.sys.Stdio.eprintln("aviso: CGEventTap inativo; usando monitor global como fallback.")
     }
 
     provide {

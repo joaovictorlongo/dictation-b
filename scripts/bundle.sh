@@ -13,6 +13,11 @@ fi
 
 mkdir -p build dist
 
+echo "Generating AppIcon.icns..."
+clang -O2 -Wall -Wextra -fobjc-arc -framework AppKit -framework CoreGraphics \
+    "$ROOT_DIR/scripts/make_icon.m" -o "$ROOT_DIR/build/make_icon"
+"$ROOT_DIR/build/make_icon" "$ROOT_DIR/build/AppIcon.iconset"
+
 echo "Building release binary (BLOOD_CPU=apple-m1)..."
 BLOOD_CPU=apple-m1 blood build dictation_b.main --release --opt=3 --lto=thin -o build/dictation-b
 
@@ -23,6 +28,7 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp build/dictation-b "$APP_DIR/Contents/MacOS/dictation-b"
+iconutil -c icns "$ROOT_DIR/build/AppIcon.iconset" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -31,6 +37,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <dict>
     <key>CFBundleExecutable</key>
     <string>dictation-b</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>dev.dictationb.app</string>
     <key>CFBundleName</key>
@@ -51,6 +59,23 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+SIGN_ID="${CODESIGN_IDENTITY:-}"
+if [ -z "$SIGN_ID" ]; then
+    # Use the SHA-1 hash rather than the CN so non-ASCII characters (e.g. "ã") never fail lookup.
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development:/ { print $2; exit }' || true)"
+fi
+if [ -z "$SIGN_ID" ]; then
+    SIGN_ID="-"
+fi
+
+echo "Signing $APP_DIR with '$SIGN_ID'..."
+if ! codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"; then
+    echo "Warning: signing with '$SIGN_ID' failed; falling back to ad-hoc signature." >&2
+    codesign --force --deep --sign - "$APP_DIR"
+fi
+
+echo "=== Code signature ==="
+codesign -dvv "$APP_DIR" 2>&1
 echo "=== Binary size ==="
 ls -lh build/dictation-b
 echo "=== App bundle size ==="

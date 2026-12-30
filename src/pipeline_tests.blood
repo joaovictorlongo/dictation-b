@@ -10,6 +10,8 @@ priv struct FakeLog {
     pub injected_paste: bool,
     pub last_state: UiState,
     pub last_text: str,
+    pub result_kind: i32,
+    pub result_label: str,
 }
 
 priv layer FakeAudio(move log: std.sync.Shared<std.sync.Mutex<FakeLog>>): AudioInput {
@@ -68,13 +70,23 @@ priv layer FakeRecognizer(move log: std.sync.Shared<std.sync.Mutex<FakeLog>>): R
     }
 }
 
-priv layer FakeInjector(move log: std.sync.Shared<std.sync.Mutex<FakeLog>>): TextInjector {
+priv layer FakeDirectInjector(move log: std.sync.Shared<std.sync.Mutex<FakeLog>>): TextInjector {
     fn inject(text: str, paste: bool) -> InjectResult {
         log.with_mutex { mut g =>
             g.injected_text = text.clone()
             g.injected_paste = paste
         }
-        InjectResult.Pasted
+        InjectResult.InsertedDirect
+    }
+}
+
+priv layer FakeFallbackInjector(move log: std.sync.Shared<std.sync.Mutex<FakeLog>>): TextInjector {
+    fn inject(text: str, paste: bool) -> InjectResult {
+        log.with_mutex { mut g =>
+            g.injected_text = text.clone()
+            g.injected_paste = paste
+        }
+        InjectResult.CopiedFallback
     }
 }
 
@@ -87,10 +99,16 @@ priv layer FakeUi(move log: std.sync.Shared<std.sync.Mutex<FakeLog>>): StatusUi 
             }
         }
     }
+    fn notify_result(kind: i32, label: str) {
+        log.with_mutex { mut g =>
+            g.result_kind = kind
+            g.result_label = label.clone()
+        }
+    }
 }
 
-test "controller push to talk lifecycle" {
-    let state = std.sync.Shared.new_mutex(FakeLog {
+priv fn new_fake_log() -> FakeLog {
+    FakeLog {
         started: false,
         stopped: false,
         audio_delivered: false,
@@ -100,7 +118,13 @@ test "controller push to talk lifecycle" {
         injected_paste: false,
         last_state: UiState.Idle,
         last_text: "",
-    })
+        result_kind: -1,
+        result_label: "",
+    }
+}
+
+test "controller push to talk lifecycle" {
+    let state = std.sync.Shared.new_mutex(new_fake_log())
     defer std.sync.Shared.release_mutex(move state)
 
     let s1 = state.share()
@@ -110,7 +134,7 @@ test "controller push to talk lifecycle" {
     provide {
         FakeAudio(move s1),
         FakeRecognizer(move s2),
-        FakeInjector(move s3),
+        FakeDirectInjector(move s3),
         FakeUi(move s4),
     } {
         let ctrl = DictationController.new("pt", 4, true)
@@ -132,5 +156,34 @@ test "controller push to talk lifecycle" {
         assert g.injected_paste
         assert g.last_text == "Olá mundo!"
         assert g.last_state is .Idle
+        assert g.result_kind == 0
+    }
+}
+
+test "controller falls back to clipboard when direct insert unavailable" {
+    let state = std.sync.Shared.new_mutex(new_fake_log())
+    defer std.sync.Shared.release_mutex(move state)
+
+    let s1 = state.share()
+    let s2 = state.share()
+    let s3 = state.share()
+    let s4 = state.share()
+    provide {
+        FakeAudio(move s1),
+        FakeRecognizer(move s2),
+        FakeFallbackInjector(move s3),
+        FakeUi(move s4),
+    } {
+        let ctrl = DictationController.new("pt", 4, true)
+        ctrl.on_ptt_down()
+        ctrl.on_tick()
+        ctrl.on_ptt_up()
+        assert ctrl.state is .Idle
+    }
+
+    state.with_mutex { mut g =>
+        assert g.injected_text == "Olá mundo!"
+        assert g.result_kind == 1
+        assert g.result_label == "Copiado"
     }
 }
