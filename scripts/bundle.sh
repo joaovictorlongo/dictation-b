@@ -59,20 +59,12 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-SIGN_ID="${CODESIGN_IDENTITY:-}"
-if [ -z "$SIGN_ID" ]; then
-    # Use the SHA-1 hash rather than the CN so non-ASCII characters (e.g. "ã") never fail lookup.
-    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development:/ { print $2; exit }' || true)"
-fi
-if [ -z "$SIGN_ID" ]; then
-    SIGN_ID="-"
-fi
+# Default to ad-hoc signing ("-") so bundling never prompts Keychain for an Xcode certificate.
+# Set CODESIGN_IDENTITY="<hash-or-name>" explicitly if you want to sign with a custom identity.
+SIGN_ID="${CODESIGN_IDENTITY:--}"
 
-echo "Signing $APP_DIR with '$SIGN_ID'..."
-if ! codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"; then
-    echo "Warning: signing with '$SIGN_ID' failed; falling back to ad-hoc signature." >&2
-    codesign --force --deep --sign - "$APP_DIR"
-fi
+echo "Signing $APP_DIR (identity: '$SIGN_ID')..."
+codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
 
 echo "=== Code signature ==="
 codesign -dvv "$APP_DIR" 2>&1
