@@ -67,10 +67,25 @@ All application logic, state transitions, JSON parsing, WAV decoding, and tests 
 
 ## Setup & Build
 
+### Guided Installer (Recommended)
+
 ```sh
-# 1. Build libtinyasr.a (CPU/NEON) + libwhisper_all.a (Metal embedded), and download
-#    en-es-it-pt.tzf, silero_vad.onnx & ggml-large-v3-turbo-q5_0.bin into
-#    ~/Library/Application Support/dictation-b/models
+# Interactive installer: checks prerequisites, explains TinyASR vs. Whisper Turbo,
+# downloads only the models you choose, sets up ~/.config/dictation-b/vocab.txt,
+# builds/signs DictationB.app, installs to /Applications, and guides macOS permissions.
+./scripts/install.sh
+
+# Non-interactive examples:
+./scripts/install.sh --yes --models tinyasr   # Ultra-light pt-BR only (~37 MiB)
+./scripts/install.sh --yes --models both      # TinyASR + Whisper Turbo Metal (~584 MiB)
+```
+
+### Manual Setup & Build
+
+```sh
+# 1. Build libtinyasr.a (CPU/NEON) + libwhisper_all.a (Metal embedded), and download models
+#    into ~/Library/Application Support/dictation-b/models
+#    (use --models tinyasr or --models whisper --models-only to download selectively)
 ./scripts/setup.sh
 
 # 2. Verify, test & lint
@@ -80,9 +95,6 @@ blood lint
 
 # 3. Build stripped release binary, generate AppIcon.icns, sign & bundle dist/DictationB.app
 ./scripts/bundle.sh
-
-# Or build, sign, install to /Applications/DictationB.app, and launch:
-./scripts/install.sh
 ```
 
 Override the model directory with `DICTATION_B_MODELS_DIR` or `--model` / `--vad`.
@@ -141,7 +153,7 @@ Copy [vocab.example.txt](vocab.example.txt) to `~/.config/dictation-b/vocab.txt`
 ### macOS Permissions
 
 - **Microphone:** prompted automatically when recording starts.
-- **Accessibility:** needed for the global Right Option `CGEventTap` push-to-talk (`kCGEventTapOptionDefault` — no separate Input Monitoring permission required) and direct cursor insertion. `bundle.sh` signs `DictationB.app` (auto-detecting an `Apple Development` identity, or ad-hoc fallback) so `Info.plist` (`dev.dictationb.app`) stays bound across rebuilds, and the running app automatically attaches the hotkey within ~0.5 s once Accessibility is enabled. Without Accessibility, `--clipboard-only` / `--no-paste` and the menu bar toggle item still work.
+- **Accessibility:** needed for the global Right Option `CGEventTap` push-to-talk (`kCGEventTapOptionDefault` — no separate Input Monitoring permission required) and direct cursor insertion. `bundle.sh` ad-hoc signs `DictationB.app` by default (never prompting Keychain for an Xcode certificate; override with `CODESIGN_IDENTITY` if desired) so `Info.plist` (`dev.dictationb.app`) stays bound across rebuilds, and the running app automatically attaches the hotkey within ~0.5 s once Accessibility is enabled. Without Accessibility, `--clipboard-only` / `--no-paste` and the menu bar toggle item still work.
 
 ## Credits & Licenses
 
