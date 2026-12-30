@@ -1,0 +1,25 @@
+namespace dictation_b
+
+test "parse vocab ignores comments, blanks, and duplicates" {
+    let raw = """
+        # Comentário inicial
+        Blood, TinyASR
+        Whisper
+
+        # Duplicatas e espaços
+          Blood  ,  pull request ,
+        ação, ação
+        """
+    let out = parse_vocab(raw, 500)
+    assert out == "Blood, TinyASR, Whisper, pull request, ação"
+}
+
+test "parse vocab truncates on term boundaries without splitting utf8" {
+    let raw = "João, ação, português, branch"
+    let out = parse_vocab(raw, 15)
+    assert out == "João, ação"
+}
+
+test "parse vocab empty input" {
+    assert parse_vocab("# only comment\n\n  \n", 200) == ""
+}

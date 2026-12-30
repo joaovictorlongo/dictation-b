@@ -172,6 +172,23 @@ uint64_t db_asr_session_new(uint64_t models_h,
     return (uint64_t)(uintptr_t)s;
 }
 
+void db_asr_session_set_context(uint64_t sess_h, const uint8_t *vocab, size_t vocab_len) {
+    if (sess_h == 0) {
+        return;
+    }
+    tinyasr_session *s = (tinyasr_session *)(uintptr_t)sess_h;
+    if (vocab == NULL || vocab_len == 0) {
+        tinyasr_session_set_context(s, NULL, NULL, NULL, 0.0f);
+        return;
+    }
+    char *vocab_c = dup_cstr(vocab, vocab_len);
+    if (vocab_c == NULL) {
+        return;
+    }
+    tinyasr_session_set_context(s, vocab_c, NULL, NULL, 1.5f);
+    free(vocab_c);
+}
+
 int32_t db_asr_session_push(uint64_t sess_h,
                             const float *pcm, size_t pcm_len,
                             uint8_t *out_json, size_t out_cap, uint64_t *out_len) {
@@ -234,6 +251,23 @@ uint64_t db_asr_file_new(uint64_t models_h,
         return 0;
     }
     return (uint64_t)(uintptr_t)f;
+}
+
+void db_asr_file_set_context(uint64_t file_h, const uint8_t *vocab, size_t vocab_len) {
+    if (file_h == 0) {
+        return;
+    }
+    tinyasr_file *f = (tinyasr_file *)(uintptr_t)file_h;
+    if (vocab == NULL || vocab_len == 0) {
+        tinyasr_file_set_context(f, NULL, NULL, NULL, 0.0f);
+        return;
+    }
+    char *vocab_c = dup_cstr(vocab, vocab_len);
+    if (vocab_c == NULL) {
+        return;
+    }
+    tinyasr_file_set_context(f, vocab_c, NULL, NULL, 1.5f);
+    free(vocab_c);
 }
 
 void db_asr_file_push(uint64_t file_h, const float *pcm, size_t pcm_len) {
