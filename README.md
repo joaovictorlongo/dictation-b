@@ -2,14 +2,20 @@
 
 # dictation-b
 
-Ultra-small, offline Brazilian Portuguese (`pt-BR`) voice-to-text dictation app for macOS (Apple Silicon), written in [**Blood**](https://github.com/anomalyco/blood) with two switchable local engines:
+Ultra-small, offline Portuguese (`pt` — `pt-BR` & `pt-PT`) voice-to-text dictation app for macOS (Apple Silicon), written in [**Blood**](https://github.com/anomalyco/blood) with two switchable local engines:
 
 - **TinyASR** (default) — INT4 Zipformer on CPU/NEON + Apple GCD (**35.2 MiB** model, ~70–85 ms, ~112 MB RSS)
-- **Whisper `large-v3-turbo` (`Q5_0`)** — `whisper.cpp` on **Apple Metal GPU** (**547 MiB** model, superior mixed `pt-BR` + English code-switching)
+- **Whisper `large-v3-turbo` (`Q5_0`)** — `whisper.cpp` on **Apple Metal GPU** (**547 MiB** model, superior mixed Portuguese + English code-switching)
 
 Both engines load an optional personal vocabulary (`~/.config/dictation-b/vocab.txt`) for biasing technical and domain-specific terms.
 
-![dictation-b — Especificações e Arquitetura (pt-BR)](assets/specs-card-ptbr.png)
+![dictation-b — Especificações e Arquitetura](assets/specs-card-ptbr.png)
+
+> [!NOTE]
+> **About Portuguese language support (`pt` vs. `pt-BR` / `pt-PT`):** neither engine is a `pt-BR`-only fine-tune nor a `pt-PT`-only model — both use the unified **`pt`** language code and work across Brazilian and European Portuguese, adapting to the speaker's accent:
+> - **TinyASR (`TelegramMessenger/TinyASR`, `en-es-it-pt.tzf`):** trained primarily on [YODAS v3](https://huggingface.co/datasets/espnet/yodas3) (Creative Commons YouTube audio, where `pt-BR` makes up the vast majority alongside a smaller share of `pt-PT`) and evaluated on FLEURS and Common Voice 17 (`pt`).
+> - **Whisper `large-v3-turbo` (`Q5_0`):** uses OpenAI Whisper's unified `pt` language token trained on a large multilingual corpus covering both `pt-BR` and `pt-PT`.
+> - The benchmarks below were recorded with a synthetic Brazilian Portuguese (`pt-BR`) voice (`say -v Luciana`).
 
 ## Measured Numbers (Apple M4, 16 GB, macOS 27.0.1)
 
